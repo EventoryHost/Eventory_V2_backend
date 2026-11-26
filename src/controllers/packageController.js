@@ -912,7 +912,7 @@ const copyName = (name) => `${name || "Untitled Package"} (Copy)`;
  * source's data, so wiping its progress would show a finished package as an
  * empty draft.
  */
-const buildDuplicate = (leanPkg, { packageGroupId, variantType, packageName }) => {
+export const buildDuplicate = (leanPkg, { packageGroupId, variantType, packageName }) => {
   const copy = stripIds(leanPkg);
   delete copy.createdAt;
   delete copy.updatedAt;

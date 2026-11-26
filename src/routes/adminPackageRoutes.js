@@ -16,6 +16,11 @@ import {
   adminGoLive,
 } from "../controllers/adminPackageController.js";
 import { updatePackageStep } from "../controllers/packageController.js";
+import {
+  adminRenameVariant,
+  adminAddVariant,
+  adminRenamePackageGroup,
+} from "../controllers/adminPackageVariantController.js";
 
 const router = express.Router();
 
@@ -35,6 +40,10 @@ router.put("/group/:packageGroupId/reject", rejectPackage);
 router.put("/group/:packageGroupId/assign-em", assignEmToPackage);
 router.put("/group/:packageGroupId/go-live", adminGoLive);
 
+// Variant management (admin counterpart of the vendor app's variant sheet)
+router.post("/group/:packageGroupId/variants", adminAddVariant);
+router.put("/group/:packageGroupId/name", adminRenamePackageGroup);
+
 router.get("/:packageId", getPackageDetails);
 router.put("/:packageId/approve", approvePackage);
 router.put("/:packageId/review-item", reviewItem);
@@ -45,6 +54,7 @@ router.put("/:packageId/reject", rejectPackage);
 router.put("/:packageId/status", updatePackageStatus);
 router.put("/:packageId/assign-em", assignEmToPackage);
 router.put("/:packageId/go-live", adminGoLive);
+router.put("/:packageId/variant-name", adminRenameVariant);
 
 // Admin-side package step edit (bypasses editable status locks)
 router.put(
