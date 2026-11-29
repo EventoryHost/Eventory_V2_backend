@@ -40,6 +40,8 @@ import adminHelpRequestRoutes from "./adminHelpRequestRoutes.js";
 import adminCommercialRoutes from "./adminCommercialRoutes.js";
 import adminSupportChatRoutes from "./adminSupportChatRoutes.js";
 import adminEmReplyTemplateRoutes from "./adminEmReplyTemplateRoutes.js";
+import adminCouponRoutes from "./adminCouponRoutes.js";
+import customerCouponRoutes from "./customerCouponRoutes.js";
 import supportChatRoutes from "./supportChatRoutes.js";
 import { slackEvents, slackInteractions } from "../controllers/slackController.js";
 
@@ -136,6 +138,8 @@ router.use("/admin/help-requests", adminHelpRequestRoutes);
 router.use("/admin/commercial", adminCommercialRoutes);
 router.use("/admin/support-chats", adminSupportChatRoutes);
 router.use("/admin/em-reply-templates", adminEmReplyTemplateRoutes);
+router.use("/admin/coupons", adminCouponRoutes);
+router.use("/customer/coupons", customerCouponRoutes);
 router.use("/support/chats", supportChatRoutes);
 
 // Slack's Interactivity Request URL ("Mark resolved" on help ticket posts):

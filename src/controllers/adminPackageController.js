@@ -121,13 +121,18 @@ export const getReviewQueue = async (req, res) => {
       page = 1,
       limit = 10,
       search,
+      status,
       sortBy = "updatedAt",
       sortOrder = "desc",
     } = req.query;
     const skip = (page - 1) * limit;
     const dir = sortOrder === "asc" ? 1 : -1;
 
-    const matchStage = { packageStatus: "Under Review" };
+    const ALLOWED_QUEUE_STATUSES = ["Under Review", "Action Required", "Approved"];
+    const matchStage =
+      status && status !== "All" && ALLOWED_QUEUE_STATUSES.includes(String(status))
+        ? { packageStatus: String(status) }
+        : { packageStatus: { $in: ALLOWED_QUEUE_STATUSES } };
     if (search) {
       const rx = { $regex: escapeRegex(String(search).slice(0, 100)), $options: "i" };
       const vendors = await Vendor.find({ businessName: rx }).select("id").lean();
@@ -174,6 +179,12 @@ export const getReviewQueue = async (req, res) => {
       pipeline.push({
         $addFields: {
           sortVal: { $toLower: { $ifNull: ["$assignedEmName", ""] } },
+        },
+      });
+    } else if (sortBy === "packageStatus") {
+      pipeline.push({
+        $addFields: {
+          sortVal: { $toLower: { $ifNull: ["$packageStatus", ""] } },
         },
       });
     } else if (sortBy === "vendor") {
