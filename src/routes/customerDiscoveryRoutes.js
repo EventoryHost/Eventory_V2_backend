@@ -17,8 +17,12 @@ import {
   getVendorReviews,
   getVendorsTotalCount,
 } from "../controllers/customerDiscoveryController.js";
-import { publicBrowseLimiter } from "../middlewares/rateLimiters.js";
+import { publicBrowseLimiter, googleReviewsLimiter } from "../middlewares/rateLimiters.js";
 import { recordView } from "../controllers/packageAnalyticsController.js";
+import {
+  getPublicGoogleReviews,
+  getPublicGoogleReviewList,
+} from "../controllers/googleBusinessController.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
 import {
   browsePackagesQuerySchema,
@@ -505,6 +509,18 @@ router.get(
   publicBrowseLimiter,
   validateRequest(reviewsQuerySchema, "query"),
   getVendorReviews
+);
+
+router.get(
+  "/vendors/:vendorId/google-reviews",
+  publicBrowseLimiter,
+  getPublicGoogleReviews
+);
+
+router.get(
+  "/vendors/:vendorId/google-reviews/list",
+  googleReviewsLimiter,
+  getPublicGoogleReviewList
 );
 
 export default router;
