@@ -14,6 +14,7 @@ const SUMMARY_FIELDS = [
   "userRatingCount",
   "googleMapsUri",
 ];
+const REVIEW_FIELDS = ["id", "rating", "userRatingCount", "googleMapsUri", "reviews"];
 
 const SHARE_LINK_HOSTS = new Set([
   "maps.app.goo.gl",
@@ -110,6 +111,27 @@ export const getPlaceSummary = async (placeId, sessionToken) => {
     rating: place.rating ?? null,
     userRatingCount: place.userRatingCount ?? 0,
     googleMapsUri: place.googleMapsUri ?? null,
+  };
+};
+
+const toReview = (review) => ({
+  authorName: review.authorAttribution?.displayName ?? "",
+  authorUri: review.authorAttribution?.uri ?? null,
+  authorPhotoUri: review.authorAttribution?.photoUri ?? null,
+  rating: review.rating ?? null,
+  text: review.text?.text ?? review.originalText?.text ?? "",
+  relativePublishTime: review.relativePublishTimeDescription ?? "",
+  publishTime: review.publishTime ?? null,
+  googleMapsUri: review.googleMapsUri ?? null,
+});
+
+export const getPlaceReviews = async (placeId) => {
+  const place = await call({ method: "get", url: placeUrl(placeId) }, REVIEW_FIELDS);
+  return {
+    rating: place.rating ?? null,
+    userRatingCount: place.userRatingCount ?? 0,
+    googleMapsUri: place.googleMapsUri ?? null,
+    reviews: (place.reviews ?? []).map(toReview),
   };
 };
 
@@ -216,6 +238,7 @@ export const resolveShareLink = async (raw) => {
 export default {
   searchBusinesses,
   getPlaceSummary,
+  getPlaceReviews,
   placeEmbedUrl,
   placeMapsUrl,
   resolveShareLink,

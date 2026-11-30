@@ -4,6 +4,7 @@ import { VISIBLE_VENDOR_FILTER } from "../utils/customerVisibility.js";
 import {
   searchBusinesses,
   getPlaceSummary,
+  getPlaceReviews,
   placeEmbedUrl,
   placeMapsUrl,
   resolveShareLink,
@@ -61,13 +62,16 @@ export const adminApproveGoogleBusiness = handle((req) => reviewLink(req.params.
 
 export const adminRejectGoogleBusiness = handle((req) => reviewLink(req.params.id, false));
 
+const findVisibleVendor = (vendorId) => {
+  const query = mongoose.Types.ObjectId.isValid(vendorId)
+    ? { $or: [{ _id: vendorId }, { id: vendorId }], ...VISIBLE_VENDOR_FILTER }
+    : { id: vendorId, ...VISIBLE_VENDOR_FILTER };
+  return Vendor.findOne(query).select("id googleBusiness").lean();
+};
+
 export const getPublicGoogleReviews = async (req, res) => {
   try {
-    const { vendorId } = req.params;
-    const query = mongoose.Types.ObjectId.isValid(vendorId)
-      ? { $or: [{ _id: vendorId }, { id: vendorId }], ...VISIBLE_VENDOR_FILTER }
-      : { id: vendorId, ...VISIBLE_VENDOR_FILTER };
-    const vendor = await Vendor.findOne(query).select("id googleBusiness").lean();
+    const vendor = await findVisibleVendor(req.params.vendorId);
     if (!vendor) {
       return res.status(404).json({ status: "FAILED", message: "Vendor not found" });
     }
@@ -84,6 +88,28 @@ export const getPublicGoogleReviews = async (req, res) => {
       },
     });
   } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to fetch Google reviews" });
+  }
+};
+
+export const getPublicGoogleReviewList = async (req, res) => {
+  try {
+    const vendor = await findVisibleVendor(req.params.vendorId);
+    if (!vendor) {
+      return res.status(404).json({ status: "FAILED", message: "Vendor not found" });
+    }
+    if (vendor.googleBusiness?.status !== "linked") {
+      return res.status(200).json({ status: "SUCCESS", googleReviews: null });
+    }
+    const reviews = await getPlaceReviews(vendor.googleBusiness.placeId);
+    return res.status(200).json({
+      status: "SUCCESS",
+      googleReviews: { ...reviews, attribution: "Google Maps" },
+    });
+  } catch (error) {
+    if (error instanceof GooglePlacesError) {
+      return res.status(error.status).json({ status: "FAILED", message: error.message });
+    }
     return res.status(500).json({ status: "ERROR", message: "Failed to fetch Google reviews" });
   }
 };
