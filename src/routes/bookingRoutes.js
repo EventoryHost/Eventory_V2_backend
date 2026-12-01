@@ -897,6 +897,38 @@ router.post("/:bookingId/change-requests", requestPackageChanges);
  *                       enum: [Pending, PaymentDue]
  *               calendarNote:
  *                 type: string
+ *               customAddOns:
+ *                 type: array
+ *                 description: |
+ *                   The full list of add-ons the vendor added to this booking.
+ *                   Replaces the stored list; send an entry's id to keep it.
+ *                   Prices are not added to the total here — the vendor carries
+ *                   them on pricing.addonsAdded in the same request.
+ *                 items:
+ *                   type: object
+ *                   required: [name]
+ *                   properties:
+ *                     id:
+ *                       type: string
+ *                     name:
+ *                       type: string
+ *                     addOnType:
+ *                       type: string
+ *                     category:
+ *                       type: string
+ *                     subCategory:
+ *                       type: string
+ *                     price:
+ *                       type: number
+ *                     billingUnit:
+ *                       type: string
+ *                     quantity:
+ *                       type: integer
+ *                     image:
+ *                       type: string
+ *                     details:
+ *                       type: object
+ *                       description: The add-on as the vendor's package add-on form produced it.
  *               confirm:
  *                 type: boolean
  *                 description: |
