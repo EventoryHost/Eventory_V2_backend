@@ -37,6 +37,7 @@ import {
   syncPackageCalendar,
 } from "./adminBookingController.js";
 import { recordVendorMilestoneDue } from "../services/vendorPayoutService.js";
+import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import {
   contextFromDeal,
   notifyVendor,
@@ -495,6 +496,7 @@ export const acknowledgeBooking = async (req, res) => {
     resolveVendorActions(booking.vendorId, booking.bookingId, BOOKING_RESPONSE_TYPES);
     const failures = await syncPackageCalendar(before, booking);
     notifyVendor("booking.confirmedByEventory", contextFromDeal(booking));
+    customerWhatsApp.bookingStatusChanged(booking);
     return respond(res, booking, warningOf(failures));
   } catch (error) {
     return serverError(res, "acknowledge booking", error);

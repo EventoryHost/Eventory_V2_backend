@@ -5,6 +5,7 @@ import { round2 } from "../utils/money.js";
 import { applyPricingBreakdown } from "../utils/pricingBreakdown.js";
 import { recordVendorMilestoneDue } from "./vendorPayoutService.js";
 import { contextFromDeal, notifyVendor } from "./vendorNotificationService.js";
+import customerWhatsApp from "./customerWhatsAppEvents.js";
 import { sendMetaPurchaseEvent } from "./metaCapiService.js";
 
 /**
@@ -309,6 +310,8 @@ export async function createBookingsFromCheckoutSession(session, payment, option
 
     notifyNewBooking(booking);
     notifyIfDoubleBooked(booking);
+    customerWhatsApp.bookingRequested(booking);
+    if (booking.customizeRequests?.length) customerWhatsApp.customisationReceived(booking, booking.customizeRequests);
 
     createdBookingIds.push(booking._id);
     purchaseValue += round2((booking.totalAmount || 0) + (booking.convenienceFee || 0));
