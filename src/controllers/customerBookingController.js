@@ -681,8 +681,10 @@ export const acceptProposal = async (req, res) => {
     ]).then(() =>
       notifyVendor("booking.proposalAccepted", { ...contextFromDeal(booking), reconfirmed: reconfirming })
     );
-    // A confirmed booking's revised terms are now agreed by both sides.
+    // A confirmed booking's revised terms are now agreed by both sides;
+    // otherwise the approval is with the vendor to confirm.
     if (reconfirming) customerWhatsApp.bookingModificationConfirmed(booking);
+    else customerWhatsApp.proposalApproved(booking);
 
     return res.status(200).json({
       status: "SUCCESS",
@@ -746,6 +748,7 @@ export const addCustomizeRequests = async (req, res) => {
       ...contextFromDeal(booking),
       requestCount: req.body.requests.length,
     });
+    customerWhatsApp.customisationReceived(booking, booking.customizeRequests.slice(-req.body.requests.length));
 
     return res.status(201).json({
       status: "SUCCESS",

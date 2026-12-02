@@ -306,6 +306,7 @@ export async function createBookingsFromCheckoutSession(session, payment, option
     notifyNewBooking(booking);
     notifyIfDoubleBooked(booking);
     customerWhatsApp.bookingRequested(booking);
+    if (booking.customizeRequests?.length) customerWhatsApp.customisationReceived(booking, booking.customizeRequests);
 
     createdBookingIds.push(booking._id);
 

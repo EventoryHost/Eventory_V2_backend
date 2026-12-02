@@ -52,6 +52,24 @@ const eventTimeOf = (booking) =>
   formatSlotTime(booking?.eventTiming?.startTime) || formatSlotTime(booking?.startTime) || "as per your booking";
 const ms = (date) => (date ? new Date(date).getTime() : 0);
 
+/** "Add Balloon arch, Remove Backdrop" — customise or change requests, as the customer named them. */
+export const describeRequests = (requests) =>
+  (requests || [])
+    .map((r) => {
+      const action = r.requestType || r.changeType;
+      const what = trimmed(r.label) || trimmed(r.item);
+      if (!what) return null;
+      return action ? `${action[0].toUpperCase()}${action.slice(1).toLowerCase()} ${what}` : what;
+    })
+    .filter(Boolean)
+    .join(", ") || null;
+
+/** The earliest unpaid instalment with an amount. */
+const nextDueMilestone = (booking) =>
+  (booking.paymentMilestones || [])
+    .filter((m) => m.status !== "Received" && m.amount > 0)
+    .sort((a, b) => (a.dueDate ? ms(a.dueDate) : Infinity) - (b.dueDate ? ms(b.dueDate) : Infinity))[0] || null;
+
 /** Default lookups against MongoDB. Tests pass their own. */
 export const mongoLookups = {
   /** The vendor's customer-facing name (pocName). vendorId is "VEN…" or an _id. */
@@ -91,6 +109,7 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
     vendorName: await vendorNameOf(booking.vendorId),
     eventName: eventNameOf(booking),
     eventDate: formatDate(booking.eventDate),
+    packageName: trimmed(booking.packageSnapshot?.name) || "your package",
   });
   const bookingRecipient = (booking) => ({ customerId: booking.customerId ? String(booking.customerId) : null });
 
@@ -131,23 +150,17 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
       });
     }),
 
-    // 4. The vendor (or Eventory) accepted, or the vendor declined.
+    // 4. The vendor (or Eventory) accepted, or the vendor declined — a
+    // separate template for each outcome.
     bookingStatusChanged: safe("bookingStatusChanged", async (booking) => {
       if (off()) return skippedOff;
-      const accepted = booking.status === "Confirmed";
-      if (!accepted && booking.status !== "Declined") return { status: "skipped", reason: "not_a_status_outcome" };
-      const base = await forBooking(booking);
-      return notify("bookingStatus", {
+      const type = { Confirmed: "bookingAccepted", Declined: "bookingDeclined" }[booking.status];
+      if (!type) return { status: "skipped", reason: "not_a_status_outcome" };
+      return notify(type, {
         ...bookingRecipient(booking),
         dedupeKey: `bookingStatus:${booking.bookingId}:${booking.status}`,
         refs: { bookingId: booking.bookingId },
-        vars: {
-          ...base,
-          statusText: accepted ? "accepted" : "declined",
-          statusDetail: accepted
-            ? "Your date is reserved. You can see the details and payment schedule in the Eventory app."
-            : "You can explore other vendors for your event in the Eventory app.",
-        },
+        vars: await forBooking(booking),
       });
     }),
 
@@ -174,18 +187,16 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
       });
     }),
 
-    // 7. Cancelled — by the customer or the vendor.
+    // 7. Cancelled — a separate template for customer and vendor
+    // cancellations. cancelledBy is only ever "Customer" or "Vendor".
     bookingCancelled: safe("bookingCancelled", async (booking) => {
       if (off()) return skippedOff;
       if (booking.status !== "Cancelled") return { status: "skipped", reason: "not_cancelled" };
-      return notify("bookingCancelled", {
+      return notify(booking.cancelledBy === "Customer" ? "bookingCancelledByCustomer" : "bookingCancelledByVendor", {
         ...bookingRecipient(booking),
         dedupeKey: `bookingCancelled:${booking.bookingId}:${ms(booking.cancelledAt)}`,
         refs: { bookingId: booking.bookingId },
-        vars: {
-          ...(await forBooking(booking)),
-          cancelledBy: booking.cancelledBy === "Customer" ? "at your request" : "by the vendor",
-        },
+        vars: await forBooking(booking),
       });
     }),
 
@@ -237,6 +248,87 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
           bookingId: booking.bookingId,
           dueDate: formatDate(milestone.dueDate),
         },
+      });
+    }),
+
+    // 10b. Scheduled: an unpaid instalment has reached (or just passed) its
+    // due date. Once per instalment and due date; stale ones aren't chased.
+    paymentOverdue: safe("paymentOverdue", async (booking, milestone, expiresAt) => {
+      if (off()) return skippedOff;
+      return notify("paymentOverdue", {
+        ...bookingRecipient(booking),
+        dedupeKey: `paymentOverdue:${booking.bookingId}:${milestone._id}:${ms(milestone.dueDate)}`,
+        refs: { bookingId: booking.bookingId, milestoneId: milestone._id },
+        expiresAt,
+        vars: {
+          amount: formatAmount(milestone.amount),
+          milestoneTitle: trimmed(milestone.title) || "instalment",
+          bookingId: booking.bookingId,
+          dueDate: formatDate(milestone.dueDate),
+        },
+      });
+    }),
+
+    // 10c. The vendor set or changed the payment plan. Nothing to say when
+    // every instalment is already paid.
+    paymentScheduleUpdated: safe("paymentScheduleUpdated", async (booking) => {
+      if (off()) return skippedOff;
+      const next = nextDueMilestone(booking);
+      if (!next) return { status: "skipped", reason: "nothing_due" };
+      const base = await forBooking(booking);
+      return notify("paymentSchedule", {
+        ...bookingRecipient(booking),
+        dedupeKey: `paymentSchedule:${booking.bookingId}:v${booking.proposalVersion || 0}`,
+        refs: { bookingId: booking.bookingId, milestoneId: next._id },
+        throttleMinutes: getConfig().modificationThrottleMinutes,
+        vars: {
+          ...base,
+          totalAmount: formatAmount(booking.totalAmount),
+          nextAmount: formatAmount(next.amount),
+          nextDueDate: formatDate(next.dueDate) || "as per your booking",
+        },
+      });
+    }),
+
+    // 4b. The customer asked for customisations — at checkout or later.
+    // [requests] is the batch just sent.
+    customisationReceived: safe("customisationReceived", async (booking, requests) => {
+      if (off()) return skippedOff;
+      const details = describeRequests(requests);
+      if (!details) return { status: "skipped", reason: "no_requests" };
+      return notify("customisationReceived", {
+        ...bookingRecipient(booking),
+        dedupeKey: `customisationReceived:${booking.bookingId}:${requests[0]._id}:${requests.length}`,
+        refs: { bookingId: booking.bookingId },
+        vars: { ...(await forBooking(booking)), customisationDetails: details },
+      });
+    }),
+
+    // 4c. The vendor turned down one or more requests in this proposal round.
+    customisationRejected: safe("customisationRejected", async (booking, rejected) => {
+      if (off()) return skippedOff;
+      const items = describeRequests(rejected);
+      if (!items) return { status: "skipped", reason: "no_requests" };
+      return notify("customisationRejected", {
+        ...bookingRecipient(booking),
+        dedupeKey: `customisationRejected:${booking.bookingId}:v${booking.proposalVersion || 0}`,
+        refs: { bookingId: booking.bookingId },
+        vars: {
+          ...(await forBooking(booking)),
+          rejectedItems: items,
+          reason: rejected.map((r) => trimmed(r.vendorNote)).find(Boolean) || "not specified",
+        },
+      });
+    }),
+
+    // 4d. The customer accepted the vendor's proposal; the vendor now confirms.
+    proposalApproved: safe("proposalApproved", async (booking) => {
+      if (off()) return skippedOff;
+      return notify("proposalApproved", {
+        ...bookingRecipient(booking),
+        dedupeKey: `proposalApproved:${booking.bookingId}:v${booking.proposalVersion || 0}`,
+        refs: { bookingId: booking.bookingId },
+        vars: await forBooking(booking),
       });
     }),
 

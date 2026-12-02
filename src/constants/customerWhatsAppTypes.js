@@ -32,10 +32,18 @@ export const CUSTOMER_WHATSAPP_TYPES = {
     variables: ["customerName", "bookingId", "vendorName", "eventName", "eventDate"],
     ttlHours: 24,
   },
-  bookingStatus: {
-    title: "Booking status update",
+  // Booking status update: one template per outcome (Meta rejected a single
+  // template carrying the outcome as a variable).
+  bookingAccepted: {
+    title: "Booking status update — accepted",
     category: "UTILITY",
-    variables: ["customerName", "bookingId", "vendorName", "eventDate", "statusText", "statusDetail"],
+    variables: ["customerName", "bookingId", "vendorName", "eventDate"],
+    ttlHours: 48,
+  },
+  bookingDeclined: {
+    title: "Booking status update — declined",
+    category: "UTILITY",
+    variables: ["customerName", "bookingId", "vendorName", "eventDate"],
     ttlHours: 48,
   },
   bookingModification: {
@@ -50,10 +58,17 @@ export const CUSTOMER_WHATSAPP_TYPES = {
     variables: ["customerName", "bookingId", "vendorName", "eventDate"],
     ttlHours: 48,
   },
-  bookingCancelled: {
-    title: "Booking cancelled",
+  // Booking cancelled: one template per side that cancelled.
+  bookingCancelledByCustomer: {
+    title: "Booking cancelled — by the customer",
     category: "UTILITY",
-    variables: ["customerName", "bookingId", "vendorName", "eventDate", "cancelledBy"],
+    variables: ["customerName", "bookingId", "vendorName", "eventDate"],
+    ttlHours: 48,
+  },
+  bookingCancelledByVendor: {
+    title: "Booking cancelled — by the vendor",
+    category: "UTILITY",
+    variables: ["customerName", "bookingId", "vendorName", "eventDate"],
     ttlHours: 48,
   },
   paymentSuccess: {
@@ -72,6 +87,36 @@ export const CUSTOMER_WHATSAPP_TYPES = {
     title: "Payment reminder",
     category: "UTILITY",
     variables: ["customerName", "amount", "milestoneTitle", "bookingId", "dueDate"],
+    ttlHours: 24,
+  },
+  paymentOverdue: {
+    title: "Payment due / overdue",
+    category: "UTILITY",
+    variables: ["customerName", "amount", "milestoneTitle", "bookingId", "dueDate"],
+    ttlHours: 24,
+  },
+  paymentSchedule: {
+    title: "Payment schedule ready",
+    category: "UTILITY",
+    variables: ["customerName", "bookingId", "packageName", "totalAmount", "nextAmount", "nextDueDate"],
+    ttlHours: 48,
+  },
+  customisationReceived: {
+    title: "Customisation request received",
+    category: "UTILITY",
+    variables: ["customerName", "bookingId", "packageName", "customisationDetails"],
+    ttlHours: 24,
+  },
+  customisationRejected: {
+    title: "Customisation request rejected",
+    category: "UTILITY",
+    variables: ["customerName", "vendorName", "rejectedItems", "bookingId", "reason"],
+    ttlHours: 48,
+  },
+  proposalApproved: {
+    title: "Proposal approved by customer",
+    category: "UTILITY",
+    variables: ["customerName", "bookingId", "vendorName"],
     ttlHours: 24,
   },
   refundInitiated: {

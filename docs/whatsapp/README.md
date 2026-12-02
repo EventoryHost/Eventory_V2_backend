@@ -42,17 +42,17 @@ Interakt → POST /api/webhooks/interakt               controllers/interaktWebho
 
 A WhatsApp failure can never fail a booking, payment, signup or profile update. Every hook is fire-and-forget and swallows its own errors.
 
-## The 14 notifications
+## The notifications
 
 | # | Type | Fires when | Hook | Sent once per |
 |---|---|---|---|---|
 | 1 | `welcome` | Account created (email, Google/Facebook, phone OTP) **or** first WhatsApp opt-in | `customerAuthController.signup`, `customerSocialAuthController`, `customerPhoneController.verifyPhoneOtp`, consent route, profile toggle | customer |
 | 2 | `vendorResponse` | Vendor sends a proposal on an enquiry | `enquiryController.sendProposal` | enquiry + proposal time |
 | 3 | `bookingRequest` | A customer checkout creates a booking | `bookingCreationService.createBookingsFromCheckoutSession` | booking |
-| 4 | `bookingStatus` | Vendor accepts (or confirms via update), Eventory force-accepts, vendor declines | `bookingController.acceptBooking` / `updateBooking(confirm)` / `declineBooking`, `adminBookingController.forceAccept` | booking + outcome |
+| 4 | `bookingAccepted` / `bookingDeclined` (two templates) | Vendor accepts (or confirms via update), Eventory force-accepts, vendor declines | `bookingController.acceptBooking` / `updateBooking(confirm)` / `declineBooking`, `adminBookingController.forceAccept` | booking + outcome |
 | 5 | `bookingModification` | Vendor changes the proposal (decisions, pricing, payment plan) | `bookingController.updateBooking` (when the proposal changed), `updatePaymentMilestones` | booking + proposal version; throttled to 1 per 30 min per booking |
 | 6 | `bookingModified` | Customer accepts the revised proposal on a booking that was already confirmed, so both sides have agreed and it's re-confirmed | `customerBookingController.acceptProposal` (re-confirming) | booking + proposal version |
-| 7 | `bookingCancelled` | Customer or vendor cancels | `customerBookingController` cancel, `bookingController.cancelBooking` | booking + cancellation time |
+| 7 | `bookingCancelledByCustomer` / `bookingCancelledByVendor` (two templates) | Customer or vendor cancels | `customerBookingController` cancel, `bookingController.cancelBooking` | booking + cancellation time |
 | 8 | `paymentSuccess` | Cashfree confirms PAID (re-verified with `PGFetchOrder`) | `customerPaymentController` webhook + status-poll recheck | payment |
 | 9 | `paymentFailed` | Cashfree reports EXPIRED / TERMINATED / `PAYMENT_FAILED_WEBHOOK` | same two places | payment |
 | 10 | `paymentReminder` | Unpaid instalment due within 48 h (configurable) | scheduler | milestone + due date |
@@ -60,6 +60,11 @@ A WhatsApp failure can never fail a booking, payment, signup or profile update. 
 | 12 | `refundCompleted` | Team marks the refund `completed` | `adminBookingController.updateRefundStatus` | booking cancellation |
 | 13 | `eventReminder` | The IST day before the event | scheduler | booking + event day |
 | 14 | `eventDay` | The event day (IST), before the event ends | scheduler | booking + event day |
+| 15 | `customisationReceived` | Booking created with customisation requests, or the customer sends more later | `bookingCreationService`, `customerBookingController.addCustomizeRequests` | request batch |
+| 16 | `customisationRejected` | Vendor's proposal turns down a request (sent instead of 5 for that round) | `bookingController.updateBooking` | booking + proposal version |
+| 17 | `proposalApproved` | Customer accepts the proposal on a not-yet-confirmed booking | `customerBookingController.acceptProposal` | booking + proposal version |
+| 18 | `paymentSchedule` | Vendor sets or changes the payment plan (sent instead of 5 when no requests were decided) | `bookingController.updatePaymentMilestones` / `updateBooking` | booking + proposal version; throttled like 5 |
+| 19 | `paymentOverdue` | Unpaid instalment reached its due date (within 3 days) | scheduler | instalment + due date |
 
 **Eligibility rules:**
 - **Payments:** a payment is never reported failed on a timeout or an uncertain status. Only Cashfree's own terminal status counts. A success is only reported after the `PGFetchOrder` re-check the code already does.
@@ -98,7 +103,7 @@ If `autoIndex` is disabled in production, create the indexes once with `WhatsApp
 |---|---|---|
 | Interakt API key | Interakt → Settings → Developer Settings. Public APIs need the **Growth** plan or higher. | `INTERAKT_API_KEY` |
 | A webhook secret you choose | You enter it in Interakt's webhook settings. Generate it with `openssl rand -hex 32`. | `INTERAKT_WEBHOOK_SECRET` |
-| Approved template code names (14) | Interakt → Templates, after Meta approves them | `WHATSAPP_TEMPLATE_*` |
+| Approved template code names (21) | Interakt → Templates, after Meta approves them | `WHATSAPP_TEMPLATE_*` |
 
 Also confirm with the admin:
 - the plan's API rate limit (300/min on Growth, 600/min on Advanced)
@@ -140,7 +145,7 @@ Not automated: the controller hooks themselves, which are one-line calls into th
 
 ## Going live
 
-1. Create and submit the 14 templates ([TEMPLATES.md](TEMPLATES.md)) and wait for approval.
+1. Create and submit the 21 templates ([TEMPLATES.md](TEMPLATES.md)) and wait for approval.
 2. On **staging**, set:
    - `INTERAKT_API_KEY`
    - `INTERAKT_WEBHOOK_SECRET`

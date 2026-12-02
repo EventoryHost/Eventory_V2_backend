@@ -1,6 +1,6 @@
 # Customer WhatsApp templates — submit in Interakt
 
-Create these 14 templates in **Interakt → Templates → Create template**, submit them to Meta for approval, and once each is **Approved** put its **code name** into `.env`.
+Create these 21 templates in **Interakt → Templates → Create template** (templates 15–19 at the end were added from the customer notification brief). Customers manage bookings on the **Eventory website**, so the copy points there, never to an app. There are 14 notifications, but booking status (4a/4b) and booking cancelled (7a/7b) each have one template per outcome. Submit them to Meta for approval, and once each is **Approved** put its **code name** into `.env`.
 
 The code name is the part of the template's dashboard URL between `template/` and `/view`. The display name won't work.
 
@@ -34,7 +34,7 @@ The code name is the part of the template's dashboard URL between `template/` an
 ### 2. New vendor response
 `WHATSAPP_TEMPLATE_VENDOR_RESPONSE` · suggested name `eventory_vendor_response` · **Utility**
 
-> Hi {{1}}, {{2}} has responded to your enquiry for your {{3}} on {{4}}. Enquiry ID: {{5}} — open the Eventory app to review their proposal.
+> Hi {{1}}, {{2}} has responded to your enquiry for your {{3}} on {{4}}. Enquiry ID: {{5}} — visit the Eventory website to review their proposal.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -57,14 +57,14 @@ The code name is the part of the template's dashboard URL between `template/` an
 | {{4}} | Event type | Wedding |
 | {{5}} | Event date | 14 Dec 2026 |
 
-### 4. Booking status update (accepted / declined)
-`WHATSAPP_TEMPLATE_BOOKING_STATUS` · suggested name `eventory_booking_status` · **Utility**
+### 4. Booking status update — two templates
 
-> Hi {{1}}, your booking {{2}} with {{3}} for {{4}} has been {{5}} by the vendor.
->
-> What's next: {{6}}
->
-> Thank you for choosing Eventory.
+The vendor's answer is sent with one of two templates, depending on the outcome. Both take the same four variables in the same order.
+
+#### 4a. Booking accepted
+`WHATSAPP_TEMPLATE_BOOKING_ACCEPTED` · suggested name `eventory_booking_accepted` · **Utility**
+
+> Hi {{1}}, good news — your booking {{2}} with {{3}} for {{4}} has been accepted by the vendor. Your date is reserved, and you can see the booking details and payment schedule on the Eventory website.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -72,15 +72,27 @@ The code name is the part of the template's dashboard URL between `template/` an
 | {{2}} | Booking ID | EVT20261110101500123 |
 | {{3}} | Vendor name | Ravi Kumar |
 | {{4}} | Event date | 14 Dec 2026 |
-| {{5}} | `accepted` or `declined` | accepted |
-| {{6}} | Accepted: "Your date is reserved. You can see the details and payment schedule in the Eventory app." Declined: "You can explore other vendors for your event in the Eventory app." | Your date is reserved. You can see the details and payment schedule in the Eventory app. |
 
-The same template covers both outcomes; {{5}} and {{6}} change. If Meta rejects the long {{6}}, split this into two templates and tell engineering, because the code would then need a second env var.
+**When it's sent:** the vendor accepts the booking, or Eventory confirms it on the vendor's behalf.
+
+#### 4b. Booking declined
+`WHATSAPP_TEMPLATE_BOOKING_DECLINED` · suggested name `eventory_booking_declined` · **Utility**
+
+> Hi {{1}}, your booking request {{2}} with {{3}} for {{4}} has been declined by the vendor. You can explore other vendors for your event on the Eventory website.
+
+| Var | Value | Sample |
+|---|---|---|
+| {{1}} | Customer's first name | Asha |
+| {{2}} | Booking ID | EVT20261110101500123 |
+| {{3}} | Vendor name | Ravi Kumar |
+| {{4}} | Event date | 14 Dec 2026 |
+
+**When it's sent:** the vendor declines the booking request.
 
 ### 5. Booking modification request
 `WHATSAPP_TEMPLATE_BOOKING_MODIFICATION` · suggested name `eventory_booking_modification` · **Utility**
 
-> Hi {{1}}, {{2}} has updated the proposal for your booking {{3}} on {{4}}. Please review the changes in the Eventory app — your action may be required to keep the booking moving.
+> Hi {{1}}, {{2}} has updated the proposal for your booking {{3}} on {{4}}. Please review the changes on the Eventory website — your action may be required to keep the booking moving.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -92,7 +104,7 @@ The same template covers both outcomes; {{5}} and {{6}} change. If Meta rejects 
 ### 6. Booking modification confirmed
 `WHATSAPP_TEMPLATE_BOOKING_MODIFIED` · suggested name `eventory_booking_modified` · **Utility**
 
-> Hi {{1}}, the updated details of your booking {{2}} with {{3}} for {{4}} are now agreed and confirmed. You can view the final booking in the Eventory app.
+> Hi {{1}}, the updated details of your booking {{2}} with {{3}} for {{4}} are now agreed and confirmed. You can view the final booking on the Eventory website.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -101,10 +113,14 @@ The same template covers both outcomes; {{5}} and {{6}} change. If Meta rejects 
 | {{3}} | Vendor name | Ravi Kumar |
 | {{4}} | Event date | 14 Dec 2026 |
 
-### 7. Booking cancelled
-`WHATSAPP_TEMPLATE_BOOKING_CANCELLED` · suggested name `eventory_booking_cancelled` · **Utility**
+### 7. Booking cancelled — two templates
 
-> Hi {{1}}, your booking {{2}} with {{3}} for {{4}} has been cancelled {{5}}. If a refund applies, we'll keep you updated on it here. You can view the details in the Eventory app.
+Which template is used depends on who cancelled. Both take the same four variables in the same order.
+
+#### 7a. Cancelled by the customer
+`WHATSAPP_TEMPLATE_BOOKING_CANCELLED_BY_CUSTOMER` · suggested name `eventory_booking_cancelled_customer` · **Utility**
+
+> Hi {{1}}, as you requested, your booking {{2}} with {{3}} for {{4}} has been cancelled. If a refund applies under the cancellation policy, we'll keep you updated on it here. You can view the details on the Eventory website.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -112,7 +128,24 @@ The same template covers both outcomes; {{5}} and {{6}} change. If Meta rejects 
 | {{2}} | Booking ID | EVT20261110101500123 |
 | {{3}} | Vendor name | Ravi Kumar |
 | {{4}} | Event date | 14 Dec 2026 |
-| {{5}} | `at your request` or `by the vendor` | at your request |
+
+**When it's sent:** the customer cancels the booking.
+
+#### 7b. Cancelled by the vendor
+`WHATSAPP_TEMPLATE_BOOKING_CANCELLED_BY_VENDOR` · suggested name `eventory_booking_cancelled_vendor` · **Utility**
+
+> Hi {{1}}, we're sorry — {{3}} has cancelled your booking {{2}} for {{4}}. If a refund applies, we'll keep you updated on it here. You can find other vendors for your event on the Eventory website.
+
+| Var | Value | Sample |
+|---|---|---|
+| {{1}} | Customer's first name | Asha |
+| {{2}} | Booking ID | EVT20261110101500123 |
+| {{3}} | Vendor name | Ravi Kumar |
+| {{4}} | Event date | 14 Dec 2026 |
+
+**When it's sent:** the vendor cancels the booking.
+
+Note that in 7b, {{3}} appears before {{2}} in the sentence. That's fine: the numbers say which value goes where, and the backend always sends them in the order {{1}}, {{2}}, {{3}}, {{4}}.
 
 ### 8. Payment successful
 `WHATSAPP_TEMPLATE_PAYMENT_SUCCESS` · suggested name `eventory_payment_success` · **Utility**
@@ -129,7 +162,7 @@ The same template covers both outcomes; {{5}} and {{6}} change. If Meta rejects 
 ### 9. Payment failed
 `WHATSAPP_TEMPLATE_PAYMENT_FAILED` · suggested name `eventory_payment_failed` · **Utility**
 
-> Hi {{1}}, your payment of {{2}} for {{3}} could not be completed. If any amount was deducted, it is usually reversed automatically by your bank — contact Eventory support if it isn't. You can try the payment again from the Eventory app.
+> Hi {{1}}, your payment of {{2}} for {{3}} could not be completed. If any amount was deducted, it is usually reversed automatically by your bank — contact Eventory support if it isn't. You can try the payment again on the Eventory website.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -142,7 +175,7 @@ Only sent when Cashfree itself reports the payment failed or the order expired o
 ### 10. Payment reminder
 `WHATSAPP_TEMPLATE_PAYMENT_REMINDER` · suggested name `eventory_payment_reminder` · **Utility**
 
-> Hi {{1}}, a payment of {{2}} ({{3}}) for your booking {{4}} is due on {{5}}. You can pay securely from the Eventory app. Please ignore this message if you've already paid.
+> Hi {{1}}, a payment of {{2}} ({{3}}) for your booking {{4}} is due on {{5}}. You can pay securely on the Eventory website. Please ignore this message if you've already paid.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -177,7 +210,7 @@ Only sent when Cashfree itself reports the payment failed or the order expired o
 ### 13. Upcoming event reminder (day before)
 `WHATSAPP_TEMPLATE_EVENT_REMINDER` · suggested name `eventory_event_reminder` · **Utility**
 
-> Hi {{1}}, a reminder that your {{2}} is tomorrow, {{3}}. Start time: {{4}}. Your vendor {{5}} is booked for it. Booking ID: {{6}} — you'll find all the details in the Eventory app.
+> Hi {{1}}, a reminder that your {{2}} is tomorrow, {{3}}. Start time: {{4}}. Your vendor {{5}} is booked for it. Booking ID: {{6}} — you'll find all the details on the Eventory website.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -191,7 +224,7 @@ Only sent when Cashfree itself reports the payment failed or the order expired o
 ### 14. Event-day reminder
 `WHATSAPP_TEMPLATE_EVENT_DAY` · suggested name `eventory_event_day` · **Utility**
 
-> Hi {{1}}, today is the day of your {{2}}! Start time: {{3}}. {{4}} is booked for it. Booking ID: {{5}} — open the Eventory app for your booking details and your vendor's on-ground contact.
+> Hi {{1}}, today is the day of your {{2}}! Start time: {{3}}. {{4}} is booked for it. Booking ID: {{5}} — visit the Eventory website for your booking details and your vendor's on-ground contact.
 
 | Var | Value | Sample |
 |---|---|---|
@@ -200,6 +233,98 @@ Only sent when Cashfree itself reports the payment failed or the order expired o
 | {{3}} | Start time, or `as per your booking` | 6:00 PM |
 | {{4}} | Vendor name | Ravi Kumar |
 | {{5}} | Booking ID | EVT20261110101500123 |
+
+---
+
+## Added from the customer notification brief
+
+These five come from the "Customer WhatsApp Notifications" brief. Each has a real trigger in the backend today. All are **Utility**, have no buttons, and point customers to the website.
+
+### 15. Customisation request received
+`WHATSAPP_TEMPLATE_CUSTOMISATION_RECEIVED` · suggested name `eventory_customisation_received` · **Utility** · brief 4.1
+
+> Hi {{1}}, we've received your customisation request for booking {{2}} ({{3}}).
+>
+> Requested: {{4}}
+>
+> The vendor will review it and share their response shortly. We'll keep you updated here, and you can track it on the Eventory website.
+
+| Var | Value | Sample |
+|---|---|---|
+| {{1}} | Customer's first name | Asha |
+| {{2}} | Booking ID | EVT20261110101500123 |
+| {{3}} | Package name | Golden Floral Decor |
+| {{4}} | The requests just sent, comma-separated (cut at 200 characters) | Add Balloon arch, Change Backdrop colour |
+
+**When it's sent:** a booking is created with customisation requests (sent alongside "booking request submitted"), or the customer sends more requests later from Review Proposal.
+
+### 16. Customisation request rejected
+`WHATSAPP_TEMPLATE_CUSTOMISATION_REJECTED` · suggested name `eventory_customisation_rejected` · **Utility** · brief 4.4 (version A)
+
+> Hi {{1}}, unfortunately {{2}} is unable to accommodate part of your customisation request: {{3}} (booking {{4}}).
+>
+> Vendor's note: {{5}}
+>
+> Please review the updated proposal on the Eventory website — you can go ahead without these items, or explore similar packages from other vendors.
+
+| Var | Value | Sample |
+|---|---|---|
+| {{1}} | Customer's first name | Asha |
+| {{2}} | Vendor name | Ravi Kumar |
+| {{3}} | The requests the vendor turned down | Add Fog machine |
+| {{4}} | Booking ID | EVT20261110101500123 |
+| {{5}} | The vendor's reason, or `not specified` | The venue doesn't allow fog machines |
+
+**When it's sent:** the vendor's proposal turns down at least one request. It replaces "booking modification request" for that round, so the customer gets one message, not two.
+
+### 17. Proposal approved by customer
+`WHATSAPP_TEMPLATE_PROPOSAL_APPROVED` · suggested name `eventory_proposal_approved` · **Utility** · brief 10.7 / 4.3
+
+> Hi {{1}}, your approval for booking {{2}} has been shared with {{3}}. The vendor will now confirm your booking, and we'll update you here as soon as they do. You can track it on the Eventory website.
+
+| Var | Value | Sample |
+|---|---|---|
+| {{1}} | Customer's first name | Asha |
+| {{2}} | Booking ID | EVT20261110101500123 |
+| {{3}} | Vendor name | Ravi Kumar |
+
+**When it's sent:** the customer accepts the vendor's proposal on a booking the vendor hasn't confirmed yet. On a booking that was already confirmed, "booking modification confirmed" (6) is sent instead.
+
+### 18. Payment schedule ready
+`WHATSAPP_TEMPLATE_PAYMENT_SCHEDULE` · suggested name `eventory_payment_schedule` · **Utility** · brief 8.3 / 10.3 / 10.6B
+
+> Hi {{1}}, the payment schedule for your booking {{2}} ({{3}}) is ready.
+>
+> Package amount: {{4}}
+> Next payment: {{5}}, due on {{6}}
+>
+> You can review the full schedule and pay securely on the Eventory website.
+
+| Var | Value | Sample |
+|---|---|---|
+| {{1}} | Customer's first name | Asha |
+| {{2}} | Booking ID | EVT20261110101500123 |
+| {{3}} | Package name | Golden Floral Decor |
+| {{4}} | Booking total | ₹50,000 |
+| {{5}} | Next unpaid instalment | ₹15,000 |
+| {{6}} | Its due date, or `as per your booking` | 20 Nov 2026 |
+
+**When it's sent:** the vendor adds or changes the payment plan without also deciding requests (if they decide requests in the same save, 5 or 16 goes out instead). Not sent when everything is already paid.
+
+### 19. Payment due / overdue
+`WHATSAPP_TEMPLATE_PAYMENT_OVERDUE` · suggested name `eventory_payment_overdue` · **Utility** · brief 10.8 / 10.9
+
+> Hi {{1}}, your payment of {{2}} ({{3}}) for booking {{4}}, due {{5}}, is still pending. Please complete it on the Eventory website to keep your booking on track. If you've already paid, please ignore this message.
+
+| Var | Value | Sample |
+|---|---|---|
+| {{1}} | Customer's first name | Asha |
+| {{2}} | Amount due | ₹15,000 |
+| {{3}} | Instalment title, as the vendor named it | Advance 2 |
+| {{4}} | Booking ID | EVT20261110101500123 |
+| {{5}} | Due date | 1 Dec 2026 |
+
+**When it's sent:** once per instalment, on the first run after its due date passes (within 3 days of it), during the 09:00–21:00 IST window. The same eligibility rules as the payment reminder (10) apply. One template covers the first and later instalments, because {{3}} names which one it is.
 
 ---
 

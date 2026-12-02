@@ -72,6 +72,19 @@ export function milestonesDueSoon(booking, now, leadHours) {
   });
 }
 
+// An instalment past its due date is chased once, within this long of it.
+export const OVERDUE_WINDOW_MS = 3 * DAY;
+
+/** Unpaid milestones whose due date has arrived within the overdue window. */
+export function milestonesOverdue(booking, now) {
+  const t = now.getTime();
+  return (booking.paymentMilestones || []).filter((m) => {
+    if (m.status === "Received" || !m.dueDate || !(m.amount > 0)) return false;
+    const due = new Date(m.dueDate).getTime();
+    return due <= t && t - due < OVERDUE_WINDOW_MS;
+  });
+}
+
 const CUSTOMER_FIELDS =
   "bookingId vendorId customerId status confirmedAt eventType packageSnapshot eventDate startTime endTime eventTiming " +
   "paymentMilestones totalAmount totalReceived refund";
@@ -85,6 +98,18 @@ export const mongoFinders = {
       refund: null,
       paymentMilestones: {
         $elemMatch: { status: { $ne: "Received" }, dueDate: { $gt: now, $lte: new Date(now.getTime() + leadHours * HOUR) } },
+      },
+    })
+      .select(CUSTOMER_FIELDS)
+      .lean(),
+  paymentOverdueCandidates: (now) =>
+    Booking.find({
+      status: { $nin: TERMINAL_STATUSES },
+      customerId: { $ne: null },
+      confirmedAt: { $ne: null },
+      refund: null,
+      paymentMilestones: {
+        $elemMatch: { status: { $ne: "Received" }, dueDate: { $lte: now, $gt: new Date(now.getTime() - OVERDUE_WINDOW_MS) } },
       },
     })
       .select(CUSTOMER_FIELDS)
@@ -126,6 +151,22 @@ export function createCustomerWhatsAppJobs({
     return sentCount(results);
   }
 
+  async function whatsappPaymentOverdue(now) {
+    const config = getConfig();
+    if (!config.enabled || !inSendWindow(now, config.scheduleWindowIst)) return 0;
+    const bookings = await finders.paymentOverdueCandidates(now);
+    const results = [];
+    for (const booking of bookings) {
+      if (!paymentReminderEligible(booking)) continue;
+      for (const milestone of milestonesOverdue(booking, now)) {
+        if (await finders.milestonePaid(booking, milestone)) continue;
+        const expiresAt = new Date(new Date(milestone.dueDate).getTime() + OVERDUE_WINDOW_MS);
+        results.push(await events.paymentOverdue(booking, milestone, expiresAt));
+      }
+    }
+    return sentCount(results);
+  }
+
   async function whatsappEventReminders(now) {
     const config = getConfig();
     if (!config.enabled || !inSendWindow(now, config.scheduleWindowIst)) return 0;
@@ -143,7 +184,7 @@ export function createCustomerWhatsAppJobs({
     return retryDue();
   }
 
-  return { whatsappPaymentReminders, whatsappEventReminders, whatsappRetries };
+  return { whatsappPaymentReminders, whatsappPaymentOverdue, whatsappEventReminders, whatsappRetries };
 }
 
 export const customerWhatsAppJobs = createCustomerWhatsAppJobs();

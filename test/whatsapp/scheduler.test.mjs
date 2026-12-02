@@ -5,6 +5,7 @@ import {
   eventReminderKind,
   inSendWindow,
   milestonesDueSoon,
+  milestonesOverdue,
   paymentReminderEligible,
 } from "../../src/services/customerWhatsAppScheduler.js";
 import { configFrom } from "./helpers.mjs";
@@ -94,11 +95,13 @@ function jobs({ env, candidates = [], paid = new Set() } = {}) {
   const sent = [];
   const events = {
     paymentReminder: async (b, m) => (sent.push(["paymentReminder", b.bookingId, m._id]), { status: "submitted" }),
+    paymentOverdue: async (b, m) => (sent.push(["paymentOverdue", b.bookingId, m._id]), { status: "submitted" }),
     eventReminder: async (b) => (sent.push(["eventReminder", b.bookingId]), { status: "submitted" }),
     eventDayReminder: async (b) => (sent.push(["eventDay", b.bookingId]), { status: "submitted" }),
   };
   const finders = {
     paymentReminderCandidates: async () => candidates,
+    paymentOverdueCandidates: async () => candidates,
     eventReminderCandidates: async () => candidates,
     milestonePaid: async (_b, m) => paid.has(m._id),
   };
@@ -133,4 +136,32 @@ test("jobs do nothing outside the send window or while disabled", async () => {
   const b = jobs({ candidates: [booking()], env: { WHATSAPP_NOTIFICATIONS_ENABLED: "false" } });
   assert.equal(await b.jobs.whatsappEventReminders(ist("2026-12-13T10:00:00")), 0);
   assert.equal(a.sent.length + b.sent.length, 0);
+});
+
+test("overdue: unpaid instalments due within the last 3 days only", () => {
+  const now = new Date("2026-12-05T06:00:00Z");
+  const b = booking({
+    paymentMilestones: [
+      { _id: "today", status: "Pending", amount: 1000, dueDate: new Date("2026-12-05T00:00:00Z") },
+      { _id: "recent", status: "Pending", amount: 1000, dueDate: new Date("2026-12-03T00:00:00Z") },
+      { _id: "stale", status: "Pending", amount: 1000, dueDate: new Date("2026-11-20T00:00:00Z") },
+      { _id: "paid", status: "Received", amount: 1000, dueDate: new Date("2026-12-04T00:00:00Z") },
+      { _id: "future", status: "Pending", amount: 1000, dueDate: new Date("2026-12-06T00:00:00Z") },
+    ],
+  });
+  assert.deepEqual(milestonesOverdue(b, now).map((m) => m._id), ["today", "recent"]);
+});
+
+test("overdue job skips cancelled bookings and instalments paid through the gateway", async () => {
+  const now = new Date("2026-12-05T06:00:00Z"); // 11:30 IST
+  const milestones = [
+    { _id: "m1", status: "Pending", amount: 1000, dueDate: new Date("2026-12-04T00:00:00Z") },
+    { _id: "m2", status: "Pending", amount: 1000, dueDate: new Date("2026-12-05T00:00:00Z") },
+  ];
+  const { sent, jobs: j } = jobs({
+    candidates: [booking({ paymentMilestones: milestones }), booking({ bookingId: "GONE", status: "Cancelled", paymentMilestones: milestones })],
+    paid: new Set(["m1"]),
+  });
+  await j.whatsappPaymentOverdue(now);
+  assert.deepEqual(sent, [["paymentOverdue", "EVT1", "m2"]]);
 });

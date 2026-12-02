@@ -653,12 +653,18 @@ export const updateBooking = async (req, res) => {
     // Did this save change what the customer is being offered? Only then is
     // it a new proposal round (see proposalVersion below).
     let proposalChanged = false;
+    // For the customer's WhatsApp update: did any request decision move, and
+    // which requests were turned down in this save.
+    let requestsChanged = false;
+    const newlyRejected = [];
 
     const applyDecision = (request, decision) => {
       if (decision.status !== undefined && decision.status !== request.status) {
         request.status = decision.status;
         request.respondedAt = new Date();
         proposalChanged = true;
+        requestsChanged = true;
+        if (request.status === "Rejected") newlyRejected.push(request);
       }
       // A note only explains a rejection; it goes with the decision.
       const note =
@@ -681,6 +687,7 @@ export const updateBooking = async (req, res) => {
         if (decision.qty !== undefined && decision.qty !== request.qty) {
           request.qty = decision.qty;
           proposalChanged = true;
+          requestsChanged = true;
         }
         applyDecision(request, decision);
       }
@@ -850,9 +857,11 @@ export const updateBooking = async (req, res) => {
       "booking.changesRequested",
       "booking.customisationRequested",
     ]);
-    // Confirming says so; otherwise a changed proposal asks the customer to
-    // review it.
+    // One message per save: confirming says so; otherwise turned-down
+    // requests, a new payment plan on its own, or a changed proposal to review.
     if (confirm) customerWhatsApp.bookingStatusChanged(booking);
+    else if (newlyRejected.length) customerWhatsApp.customisationRejected(booking, newlyRejected);
+    else if (Array.isArray(paymentMilestones) && !requestsChanged) customerWhatsApp.paymentScheduleUpdated(booking);
     else if (proposalChanged) customerWhatsApp.bookingModificationRequested(booking);
 
     if (confirm) await syncPackageBooked(booking.packageId, booking.eventDate);
@@ -1071,7 +1080,7 @@ export const updatePaymentMilestones = async (req, res) => {
     booking.proposalVersion = (booking.proposalVersion || 0) + 1;
     booking.proposalSentAt = new Date();
     await booking.save();
-    customerWhatsApp.bookingModificationRequested(booking);
+    customerWhatsApp.paymentScheduleUpdated(booking);
 
     return res.status(200).json({
       status: "SUCCESS",

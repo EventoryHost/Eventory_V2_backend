@@ -97,17 +97,17 @@ test("3. booking request submitted", async () => {
   assert.deepEqual(values(), ["Asha", "EVT20261101000000001", "Ravi Kumar", "Wedding", "14 Dec 2026"]);
 });
 
-test("4. booking status — accepted and declined use different values", async () => {
+test("4. booking status — accepted and declined use separate templates", async () => {
   const { events, last, values } = harness();
   await events.bookingStatusChanged(booking({ status: "Confirmed" }));
+  assert.equal(last().type, "bookingAccepted");
   assert.equal(last().input.dedupeKey, "bookingStatus:EVT20261101000000001:Confirmed");
-  assert.equal(values()[4], "accepted");
-  assert.match(values()[5], /reserved/);
+  assert.deepEqual(values(), ["Asha", "EVT20261101000000001", "Ravi Kumar", "14 Dec 2026"]);
 
   await events.bookingStatusChanged(booking({ status: "Declined" }));
+  assert.equal(last().type, "bookingDeclined");
   assert.equal(last().input.dedupeKey, "bookingStatus:EVT20261101000000001:Declined");
-  assert.equal(values()[4], "declined");
-  assert.match(values()[5], /other vendors/);
+  assert.deepEqual(values(), ["Asha", "EVT20261101000000001", "Ravi Kumar", "14 Dec 2026"]);
 });
 
 test("4. booking status — other statuses send nothing", async () => {
@@ -132,14 +132,15 @@ test("6. modification confirmed", async () => {
   assert.equal(last().input.dedupeKey, "bookingModified:EVT20261101000000001:v3");
 });
 
-test("7. cancelled — by customer or vendor; only when actually cancelled", async () => {
+test("7. cancelled — separate templates for customer and vendor; only when actually cancelled", async () => {
   const { events, last, values, calls } = harness();
   const cancelledAt = new Date("2026-11-11T00:00:00Z");
   await events.bookingCancelled(booking({ status: "Cancelled", cancelledBy: "Customer", cancelledAt }));
+  assert.equal(last().type, "bookingCancelledByCustomer");
   assert.equal(last().input.dedupeKey, `bookingCancelled:EVT20261101000000001:${cancelledAt.getTime()}`);
-  assert.equal(values()[4], "at your request");
+  assert.deepEqual(values(), ["Asha", "EVT20261101000000001", "Ravi Kumar", "14 Dec 2026"]);
   await events.bookingCancelled(booking({ status: "Cancelled", cancelledBy: "Vendor", cancelledAt }));
-  assert.equal(values()[4], "by the vendor");
+  assert.equal(last().type, "bookingCancelledByVendor");
   const before = calls.length;
   await events.bookingCancelled(booking({ status: "Confirmed" }));
   assert.equal(calls.length, before);
@@ -228,4 +229,73 @@ test("a failing lookup never rejects to the caller", async () => {
   });
   const result = await events.bookingRequested(booking());
   assert.equal(result.status, "error");
+});
+
+// ── Added from the customer notification brief ───────────────────────────
+test("customisation received — lists the batch just sent", async () => {
+  const { events, last, values } = harness();
+  const requests = [
+    { _id: "r1", requestType: "add", label: "Balloon arch" },
+    { _id: "r2", requestType: "change", label: "Backdrop colour" },
+  ];
+  await events.customisationReceived(booking({ packageSnapshot: { name: "Golden Decor" } }), requests);
+  assert.equal(last().type, "customisationReceived");
+  assert.equal(last().input.dedupeKey, "customisationReceived:EVT20261101000000001:r1:2");
+  assert.deepEqual(values(), ["Asha", "EVT20261101000000001", "Golden Decor", "Add Balloon arch, Change Backdrop colour"]);
+});
+
+test("customisation received — nothing to describe sends nothing", async () => {
+  const { events, calls } = harness();
+  await events.customisationReceived(booking(), []);
+  assert.equal(calls.length, 0);
+});
+
+test("customisation rejected — rejected items and the vendor's reason", async () => {
+  const { events, last, values } = harness();
+  await events.customisationRejected(booking(), [{ _id: "r1", requestType: "add", label: "Fog machine", vendorNote: "Venue doesn't allow it" }]);
+  assert.equal(last().type, "customisationRejected");
+  assert.equal(last().input.dedupeKey, "customisationRejected:EVT20261101000000001:v3");
+  assert.deepEqual(values(), ["Asha", "Ravi Kumar", "Add Fog machine", "EVT20261101000000001", "Venue doesn't allow it"]);
+  await events.customisationRejected(booking(), [{ _id: "r2", changeType: "Remove", item: "Stage" }]);
+  assert.equal(values()[4], "not specified");
+});
+
+test("proposal approved by customer", async () => {
+  const { events, last, values } = harness();
+  await events.proposalApproved(booking());
+  assert.equal(last().type, "proposalApproved");
+  assert.equal(last().input.dedupeKey, "proposalApproved:EVT20261101000000001:v3");
+  assert.deepEqual(values(), ["Asha", "EVT20261101000000001", "Ravi Kumar"]);
+});
+
+test("payment schedule — next unpaid instalment; skipped when all paid", async () => {
+  const { events, last, values, calls } = harness();
+  await events.paymentScheduleUpdated(
+    booking({
+      totalAmount: 50000,
+      packageSnapshot: { name: "Golden Decor" },
+      paymentMilestones: [
+        { _id: "m0", title: "Token", amount: 5000, status: "Received", dueDate: new Date("2026-11-01T00:00:00Z") },
+        { _id: "m2", title: "Balance", amount: 30000, status: "Pending", dueDate: new Date("2026-12-10T06:30:00Z") },
+        { _id: "m1", title: "Advance", amount: 15000, status: "Pending", dueDate: new Date("2026-11-20T06:30:00Z") },
+      ],
+    })
+  );
+  assert.equal(last().type, "paymentSchedule");
+  assert.equal(last().input.dedupeKey, "paymentSchedule:EVT20261101000000001:v3");
+  assert.deepEqual(values(), ["Asha", "EVT20261101000000001", "Golden Decor", "₹50,000", "₹15,000", "20 Nov 2026"]);
+  const before = calls.length;
+  await events.paymentScheduleUpdated(booking({ paymentMilestones: [{ _id: "m0", amount: 5000, status: "Received" }] }));
+  assert.equal(calls.length, before);
+});
+
+test("payment overdue — per instalment and due date, with expiry", async () => {
+  const { events, last, values } = harness();
+  const dueDate = new Date("2026-12-01T06:30:00Z");
+  const expiresAt = new Date("2026-12-04T06:30:00Z");
+  await events.paymentOverdue(booking(), { _id: "m1", title: "Advance 2", amount: 15000, dueDate }, expiresAt);
+  assert.equal(last().type, "paymentOverdue");
+  assert.equal(last().input.dedupeKey, `paymentOverdue:EVT20261101000000001:m1:${dueDate.getTime()}`);
+  assert.equal(last().input.expiresAt, expiresAt);
+  assert.deepEqual(values(), ["Asha", "₹15,000", "Advance 2", "EVT20261101000000001", "1 Dec 2026"]);
 });
