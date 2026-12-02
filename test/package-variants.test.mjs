@@ -98,6 +98,9 @@ const variantDoc = (vendor, groupId, name, price, extra = {}) => ({
   step2_productsAndPricing: { included: [`${name} inclusion A`, `${name} inclusion B`] },
   step3_policiesAndCharges: { packagePricing: { price, billingUnit: "per event" } },
   bookingSettings: { bookingType: "Ready-to-Book", paymentType: "Free" },
+  // Live packages reach Live through EM approval; resuming a paused package
+  // requires that Approved entry (packageReviewService.resumeGroup).
+  reviewHistory: [{ event: "Approved", by: "test", at: new Date() }],
   ...extra,
 });
 

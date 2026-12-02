@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { notifyPackageGroup } from "../services/vendorNotificationService.js";
 import Package, { PACKAGE_STATUSES } from "../models/Package.js";
 import Vendor from "../models/Vendor.js";
+import { getModelForVendor } from "../utils/modelRegistry.js";
 import {
   EM_ITEM_TYPES,
   EM_ITEM_STATUSES,
@@ -133,13 +134,18 @@ export const getReviewQueue = async (req, res) => {
       page = 1,
       limit = 10,
       search,
+      status,
       sortBy = "updatedAt",
       sortOrder = "desc",
     } = req.query;
     const skip = (page - 1) * limit;
     const dir = sortOrder === "asc" ? 1 : -1;
 
-    const matchStage = { packageStatus: "Under Review" };
+    const ALLOWED_QUEUE_STATUSES = ["Under Review", "Action Required", "Approved"];
+    const matchStage =
+      status && status !== "All" && ALLOWED_QUEUE_STATUSES.includes(String(status))
+        ? { packageStatus: String(status) }
+        : { packageStatus: { $in: ALLOWED_QUEUE_STATUSES } };
     if (search) {
       const rx = { $regex: escapeRegex(String(search).slice(0, 100)), $options: "i" };
       const vendors = await Vendor.find({ businessName: rx }).select("id").lean();
@@ -186,6 +192,12 @@ export const getReviewQueue = async (req, res) => {
       pipeline.push({
         $addFields: {
           sortVal: { $toLower: { $ifNull: ["$assignedEmName", ""] } },
+        },
+      });
+    } else if (sortBy === "packageStatus") {
+      pipeline.push({
+        $addFields: {
+          sortVal: { $toLower: { $ifNull: ["$packageStatus", ""] } },
         },
       });
     } else if (sortBy === "vendor") {
@@ -828,31 +840,55 @@ export const addVariant = async (req, res) => {
     const name = validateVariantName(req.body?.variantType);
     const groupFilter = await buildGroupFilter(req.params.packageGroupId);
 
-    const { sourceVariantId } = req.body || {};
-    if (sourceVariantId !== undefined && !mongoose.isValidObjectId(sourceVariantId)) {
-      return res.status(400).json({ success: false, message: "Invalid sourceVariantId" });
+    // Two spellings of the source: `copyFromPackageId` (the admin package
+    // editor's VariantManager) and `sourceVariantId` (the review queue's tabs).
+    // Without either, the new variant starts as a blank Draft.
+    const sourceId = req.body?.copyFromPackageId ?? req.body?.sourceVariantId;
+    if (sourceId !== undefined && !mongoose.isValidObjectId(sourceId)) {
+      return res.status(400).json({ success: false, message: "Invalid source variant id" });
     }
-    const source = sourceVariantId
-      ? await Package.findOne(withinGroup(groupFilter, { _id: sourceVariantId })).lean()
-      : (await Package.findOne(withinGroup(groupFilter, { packageStatus: { $ne: "Deleted" } }))
-          .sort({ createdAt: 1, _id: 1 })
-          .lean()) ||
-        (await Package.findOne(groupFilter).sort({ createdAt: 1, _id: 1 }).lean());
-    if (!source) {
-      return res.status(404).json({
-        success: false,
-        message: sourceVariantId ? "That variant is not part of this package" : "Package group not found",
-      });
+
+    // The group's founding variant fixes vendor, vendor type and group id.
+    const anchor = await Package.findOne(groupFilter).sort({ createdAt: 1, _id: 1 }).lean();
+    if (!anchor) return res.status(404).json({ success: false, message: "Package not found" });
+
+    const source = sourceId
+      ? await Package.findOne(withinGroup(groupFilter, { _id: sourceId })).lean()
+      : null;
+    if (sourceId && !source) {
+      return res.status(404).json({ success: false, message: "Variant to copy from not found in this package" });
     }
 
     await assertVariantNameAvailable(groupFilter, name);
-    // A new variant starts with its own clean review state (no inherited
-    // EM action, submission count or audit rows from the source).
-    const variant = await createVariantFromSource(source, name, { resetReview: true });
+
+    let variant;
+    if (source) {
+      // A copied variant starts with its own clean review state (no inherited
+      // EM action, submission count or audit rows from the source).
+      variant = await createVariantFromSource(source, name, { resetReview: true });
+    } else {
+      const groupId = normalizeGroupId(anchor.packageGroupId) ?? String(anchor._id);
+      if (!normalizeGroupId(anchor.packageGroupId)) {
+        await Package.updateOne({ _id: anchor._id }, { $set: { packageGroupId: groupId } });
+      }
+      const Model = getModelForVendor(anchor.vendorType);
+      variant = await new Model({
+        vendorId: anchor.vendorId,
+        vendorType: anchor.vendorType,
+        packageStatus: "Draft",
+        packageGroupId: groupId,
+        variantType: name,
+        step1_eventAndCrew: {
+          packageName: anchor.step1_eventAndCrew?.packageName || "Untitled Package",
+          eventCategories: [],
+        },
+      }).save();
+    }
 
     res.status(201).json({
       success: true,
       data: {
+        _id: variant._id,
         packageId: variant._id,
         packageGroupId: variant.packageGroupId,
         vendorId: variant.vendorId,

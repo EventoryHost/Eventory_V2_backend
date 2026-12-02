@@ -352,6 +352,27 @@ const SelectedAddOnSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// An add-on the vendor offers on top of the package while answering the
+// customer's requests. The top-level fields are what list screens read;
+// `details` keeps the full add-on exactly as the vendor's package add-on
+// form produced it (vendor-type specific: physicalSpec, materialOptions,
+// spaceDetails, ...).
+const CustomAddOnSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true },
+    addOnType: { type: String, default: null, trim: true },
+    category: { type: String, default: null, trim: true },
+    subCategory: { type: String, default: null, trim: true },
+    price: { type: Number, default: 0, min: 0 },
+    billingUnit: { type: String, default: null, trim: true },
+    quantity: { type: Number, default: 1, min: 1 },
+    image: { type: String, default: null },
+    details: { type: mongoose.Schema.Types.Mixed, default: {} },
+    addedAt: { type: Date, default: Date.now },
+  },
+  { _id: true }
+);
+
 // Same gap/fix as SelectedAddOnSchema above, for choose-N picks instead of
 // add-ons: pricing.itemsAdded only ever kept the rolled-up total, and this
 // schema had no field to carry the actual selections (which items, from
@@ -595,6 +616,10 @@ const BookingSchema = new mongoose.Schema(
     // SelectedAddOnSchema's own comment above for why this was missing
     // entirely until now.
     selectedAddOns: { type: [SelectedAddOnSchema], default: [] },
+
+    // Add-ons the vendor added to this booking from the booking details
+    // screen (step 2 of "Make Your Proposal") — see CustomAddOnSchema.
+    customAddOns: { type: [CustomAddOnSchema], default: [] },
 
     // The choose-N picks actually selected on this booking's line at
     // checkout, carried through cart -> checkout line -> here — see

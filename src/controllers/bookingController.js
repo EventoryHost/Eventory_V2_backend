@@ -13,6 +13,7 @@ import { isSameVendor } from "../services/packageVariantService.js";
 import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
 import { resolveVendorActions } from "../services/vendorNotificationService.js";
+import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import { BOOKING_RESPONSE_TYPES } from "../constants/vendorNotificationTypes.js";
 import {
   applyPricingBreakdown,
@@ -426,6 +427,7 @@ export const acceptBooking = async (req, res) => {
     booking.confirmedAt = booking.confirmedAt || new Date();
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId, BOOKING_RESPONSE_TYPES);
+    customerWhatsApp.bookingStatusChanged(booking);
 
     await syncPackageBooked(booking.packageId, booking.eventDate);
 
@@ -460,6 +462,7 @@ export const declineBooking = async (req, res) => {
     booking.declineReason = req.body?.reason?.trim() || null;
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId);
+    customerWhatsApp.bookingStatusChanged(booking);
 
     return res.status(200).json({
       status: "SUCCESS",
@@ -494,6 +497,7 @@ export const cancelBooking = async (req, res) => {
     booking.cancellationReason = req.body?.reason?.trim() || null;
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId);
+    customerWhatsApp.bookingCancelled(booking);
 
     // Unconditional as of 2026-09-25 — this used to be gated on
     // `previousStatus === "Confirmed"`, on the assumption that only an
@@ -596,12 +600,24 @@ const PRICING_FIELDS = [
 /**
  * @desc    Apply the vendor's edits to a booking
  * @route   PUT /api/bookings/:bookingId
- * @body    { changeRequests?: [{ id, status?, qty?, vendorNote? }], customizeRequests?: [{ id, status?, vendorNote? }], pricing?, paymentMilestones?: [{ id?, title, amount, ... }], calendarNote? }
+ * @body    { changeRequests?: [{ id, status?, qty?, vendorNote? }], customizeRequests?: [{ id, status?, vendorNote? }], pricing?, paymentMilestones?: [{ id?, title, amount, ... }], calendarNote?, customAddOns?: [{ id?, name, price?, quantity?, category?, details?, ... }] }
  *
  * Everything the vendor changes on the details screen is saved in one call, so
  * a half-applied edit is not reachable: decisions and the price they were
  * agreed at land together or not at all.
  */
+const customAddOnSignature = (addOn) => ({
+  name: addOn.name,
+  addOnType: addOn.addOnType ?? null,
+  category: addOn.category ?? null,
+  subCategory: addOn.subCategory ?? null,
+  price: addOn.price ?? 0,
+  billingUnit: addOn.billingUnit ?? null,
+  quantity: addOn.quantity ?? 1,
+  image: addOn.image ?? null,
+  details: addOn.details ?? {},
+});
+
 export const updateBooking = async (req, res) => {
   try {
     const validation = validateBookingUpdate(req.body);
@@ -624,6 +640,7 @@ export const updateBooking = async (req, res) => {
       paymentMilestones,
       calendarNote,
       confirm,
+      customAddOns,
     } = req.body;
 
     // `confirm` is kept for older clients, but the vendor can only confirm a
@@ -639,12 +656,18 @@ export const updateBooking = async (req, res) => {
     // Did this save change what the customer is being offered? Only then is
     // it a new proposal round (see proposalVersion below).
     let proposalChanged = false;
+    // For the customer's WhatsApp update: did any request decision move, and
+    // which requests were turned down in this save.
+    let requestsChanged = false;
+    const newlyRejected = [];
 
     const applyDecision = (request, decision) => {
       if (decision.status !== undefined && decision.status !== request.status) {
         request.status = decision.status;
         request.respondedAt = new Date();
         proposalChanged = true;
+        requestsChanged = true;
+        if (request.status === "Rejected") newlyRejected.push(request);
       }
       // A note only explains a rejection; it goes with the decision.
       const note =
@@ -667,6 +690,7 @@ export const updateBooking = async (req, res) => {
         if (decision.qty !== undefined && decision.qty !== request.qty) {
           request.qty = decision.qty;
           proposalChanged = true;
+          requestsChanged = true;
         }
         applyDecision(request, decision);
       }
@@ -685,6 +709,34 @@ export const updateBooking = async (req, res) => {
         }
         applyDecision(request, decision);
       }
+    }
+
+    // The client sends the whole list: entries carrying the id of one already
+    // on the booking keep that id and its addedAt, everything else is new.
+    if (Array.isArray(customAddOns)) {
+      const existing = new Map(
+        (booking.customAddOns || []).map((a) => [String(a._id), a])
+      );
+      const before = JSON.stringify(
+        (booking.customAddOns || []).map(customAddOnSignature)
+      );
+      booking.customAddOns = customAddOns.map((addOn) => {
+        const previous = addOn.id ? existing.get(String(addOn.id)) : null;
+        return {
+          ...(previous ? { _id: previous._id, addedAt: previous.addedAt } : {}),
+          name: addOn.name.trim(),
+          addOnType: addOn.addOnType?.trim() || null,
+          category: addOn.category?.trim() || null,
+          subCategory: addOn.subCategory?.trim() || null,
+          price: addOn.price ?? 0,
+          billingUnit: addOn.billingUnit?.trim() || null,
+          quantity: addOn.quantity ?? 1,
+          image: addOn.image || null,
+          details: addOn.details || {},
+        };
+      });
+      const after = JSON.stringify(booking.customAddOns.map(customAddOnSignature));
+      if (before !== after) proposalChanged = true;
     }
 
     // Read before the plan or the price moves — see unattributedReceived and
@@ -836,6 +888,12 @@ export const updateBooking = async (req, res) => {
       "booking.changesRequested",
       "booking.customisationRequested",
     ]);
+    // One message per save: confirming says so; otherwise turned-down
+    // requests, a new payment plan on its own, or a changed proposal to review.
+    if (confirm) customerWhatsApp.bookingStatusChanged(booking);
+    else if (newlyRejected.length) customerWhatsApp.customisationRejected(booking, newlyRejected);
+    else if (Array.isArray(paymentMilestones) && !requestsChanged) customerWhatsApp.paymentScheduleUpdated(booking);
+    else if (proposalChanged) customerWhatsApp.bookingModificationRequested(booking);
 
     if (confirm) await syncPackageBooked(booking.packageId, booking.eventDate);
 
@@ -1053,6 +1111,7 @@ export const updatePaymentMilestones = async (req, res) => {
     booking.proposalVersion = (booking.proposalVersion || 0) + 1;
     booking.proposalSentAt = new Date();
     await booking.save();
+    customerWhatsApp.paymentScheduleUpdated(booking);
 
     return res.status(200).json({
       status: "SUCCESS",

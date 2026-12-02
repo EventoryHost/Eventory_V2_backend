@@ -15,6 +15,7 @@ import {
 } from "../services/vendorNotificationService.js";
 import { buildPackageSnapshot, packageGroupIdOf } from "../utils/packageSnapshot.js";
 import { isSameVendor } from "../services/packageVariantService.js";
+import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import {
   applyPricingBreakdown,
   withPricingBreakdown,
@@ -552,6 +553,7 @@ export const sendProposal = async (req, res) => {
     await enquiry.save();
     // The vendor has answered: the enquiry leaves "actions required".
     resolveVendorActions(enquiry.vendorId, enquiry.enquiryId);
+    customerWhatsApp.vendorResponse(enquiry);
 
     return res.status(200).json({
       status: "SUCCESS",

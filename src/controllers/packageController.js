@@ -959,6 +959,10 @@ export const deletePackage = async (req, res) => {
 
 const copyName = (name) => `${name || "Untitled Package"} (Copy)`;
 
+// buildDuplicate now lives in packageVariantService (shared with the admin
+// variant endpoints); re-exported so existing imports from here keep working.
+export { buildDuplicate };
+
 /**
  * @desc Duplicate a package — every variant of it.
  *

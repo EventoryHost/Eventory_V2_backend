@@ -12,6 +12,8 @@ import { resolveVendorRefId } from "../utils/resolveVendor.js";
 import { getEffectivePackagePrice } from "../utils/packagePrice.js";
 import { recordCommercialEvent } from "../services/commercial/commercialEvents.js";
 import { hiddenVendorKeys, visibleVendorIdClause } from "../utils/customerVisibility.js";
+import Coupon from "../models/Coupon.js";
+import { evaluateCoupon } from "./couponController.js";
 
 /**
  * Cart CRUD — Phase 3 Step 13. Every route runs behind identifyCartOwner
@@ -143,7 +145,29 @@ async function buildCartPayload(cart) {
 
   const vendors = [...vendorGroups.values()];
   const subtotal = round2(vendors.reduce((sum, v) => sum + v.vendorSubtotal, 0));
-  const discount = cart.coupon?.discountAmount || 0;
+  let discount = 0;
+  let couponPayload = null;
+  if (cart.coupon?.code) {
+    const couponDoc = await Coupon.findOne({ code: cart.coupon.code.toUpperCase() }).lean();
+    const evalRes = evaluateCoupon(couponDoc, subtotal);
+    if (evalRes.valid) {
+      discount = evalRes.discountAmount;
+      couponPayload = {
+        code: couponDoc.code,
+        discountAmount: discount,
+        appliedAt: cart.coupon.appliedAt,
+        discountType: couponDoc.discountType,
+        discountValue: couponDoc.discountValue,
+      };
+    } else {
+      couponPayload = {
+        code: cart.coupon.code,
+        discountAmount: 0,
+        appliedAt: cart.coupon.appliedAt,
+        invalidReason: evalRes.reason,
+      };
+    }
+  }
   const total = round2(Math.max(0, subtotal - discount));
 
   const selectedDates = [
@@ -159,7 +183,7 @@ async function buildCartPayload(cart) {
     itemCount: enrichedItems.length,
     vendorCount: vendors.length,
     vendors,
-    coupon: cart.coupon || null,
+    coupon: couponPayload,
     bookingNote: cart.bookingNote || "",
     subtotal,
     discount,
@@ -500,15 +524,26 @@ export const moveCartItemToWishlist = async (req, res) => {
 export const applyCoupon = async (req, res) => {
   try {
     const { code } = req.body;
-    const { cart } = await getOrCreateCart(req);
+    const normalized = String(code || "").trim().toUpperCase();
+    if (!normalized) {
+      return res.status(400).json({ status: "FAILED", message: "Coupon code is required" });
+    }
 
-    cart.coupon = { code: code.toUpperCase(), discountAmount: 0, appliedAt: new Date() };
+    const couponDoc = await Coupon.findOne({ code: normalized }).lean();
+    const { cart } = await getOrCreateCart(req);
+    const currentPayload = await buildCartPayload(cart);
+    const evalRes = evaluateCoupon(couponDoc, currentPayload.subtotal);
+    if (!evalRes.valid) {
+      return res.status(400).json({ status: "FAILED", message: evalRes.reason || "Invalid coupon code" });
+    }
+
+    cart.coupon = { code: couponDoc.code, discountAmount: evalRes.discountAmount, appliedAt: new Date() };
     await cart.save();
 
     const payload = await buildCartPayload(cart);
     return res.status(200).json({
       status: "SUCCESS",
-      message: "Coupon code saved. Discount calculation is not implemented yet (no coupon/offer system exists) — this is a placeholder until that's built.",
+      message: `Coupon ${couponDoc.code} applied`,
       ...payload,
     });
   } catch (error) {

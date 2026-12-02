@@ -20,6 +20,7 @@ import {
   deactivateVariant,
 } from "../controllers/adminPackageController.js";
 import { updatePackageStep } from "../controllers/packageController.js";
+import { adminRenamePackageGroup } from "../controllers/adminPackageVariantController.js";
 
 const router = express.Router();
 
@@ -40,6 +41,9 @@ router.put("/group/:packageGroupId/assign-em", assignEmToPackage);
 router.put("/group/:packageGroupId/go-live", adminGoLive);
 // Variant management: add a variant to an existing package.
 router.post("/group/:packageGroupId/variants", addVariant);
+
+// Variant management (admin counterpart of the vendor app's variant sheet)
+router.put("/group/:packageGroupId/name", adminRenamePackageGroup);
 
 router.get("/:packageId", getPackageDetails);
 router.put("/:packageId/approve", approvePackage);
