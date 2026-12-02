@@ -35,7 +35,7 @@ import {
 // ─── Constants ──────────────────────────────────────────────
 
 /** Default vendor response window when the caller does not supply one. */
-const RESPONSE_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const RESPONSE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 // ─── Helpers ────────────────────────────────────────────────
 // findBooking and the response helpers are exported for the other vendor
@@ -141,7 +141,7 @@ export const revertPackageAvailability = async (packageId, eventDate) =>
  * instalment as a share, so the amounts are resolved against this booking's
  * own total rather than the package's list price.
  */
-const milestonesFromPackage = (pkg, total) => {
+export const milestonesFromPackage = (pkg, total) => {
   const planned = pkg.paymentMilestones?.milestones ?? [];
   if (!planned.length) return [];
 
@@ -194,7 +194,7 @@ const scheduleExtra = (booking, unattributed) => {
   return Math.min(Math.max(0, gap), (booking.convenienceFee || 0) + 100);
 };
 
-const syncTotalReceived = (booking, unattributed = 0) => {
+export const syncTotalReceived = (booking, unattributed = 0) => {
   booking.totalReceived = receivedMilestonesTotal(booking) + unattributed;
 };
 
@@ -203,7 +203,7 @@ const allRequests = (booking) => [
   ...(booking.customizeRequests || []),
 ];
 
-const pendingRequestCount = (booking) =>
+export const pendingRequestCount = (booking) =>
   allRequests(booking).filter((request) => request.status === "Pending").length;
 
 /**
@@ -591,7 +591,7 @@ export const requestPackageChanges = async (req, res) => {
 };
 
 // Title of the milestone added when a repriced booking is already fully paid.
-const REVISED_PRICE_LABEL = "Revised Price Balance";
+export const REVISED_PRICE_LABEL = "Revised Price Balance";
 // Same, for the convenience fee when every instalment is already paid.
 const CONVENIENCE_FEE_LABEL = "Convenience Fee";
 
@@ -610,12 +610,24 @@ const PRICING_FIELDS = [
 /**
  * @desc    Apply the vendor's edits to a booking
  * @route   PUT /api/bookings/:bookingId
- * @body    { changeRequests?: [{ id, status?, qty?, vendorNote? }], customizeRequests?: [{ id, status?, vendorNote? }], pricing?, paymentMilestones?: [{ id?, title, amount, ... }], calendarNote? }
+ * @body    { changeRequests?: [{ id, status?, qty?, vendorNote? }], customizeRequests?: [{ id, status?, vendorNote? }], pricing?, paymentMilestones?: [{ id?, title, amount, ... }], calendarNote?, customAddOns?: [{ id?, name, price?, quantity?, category?, details?, ... }] }
  *
  * Everything the vendor changes on the details screen is saved in one call, so
  * a half-applied edit is not reachable: decisions and the price they were
  * agreed at land together or not at all.
  */
+const customAddOnSignature = (addOn) => ({
+  name: addOn.name,
+  addOnType: addOn.addOnType ?? null,
+  category: addOn.category ?? null,
+  subCategory: addOn.subCategory ?? null,
+  price: addOn.price ?? 0,
+  billingUnit: addOn.billingUnit ?? null,
+  quantity: addOn.quantity ?? 1,
+  image: addOn.image ?? null,
+  details: addOn.details ?? {},
+});
+
 export const updateBooking = async (req, res) => {
   try {
     const validation = validateBookingUpdate(req.body);
@@ -638,6 +650,7 @@ export const updateBooking = async (req, res) => {
       paymentMilestones,
       calendarNote,
       confirm,
+      customAddOns,
     } = req.body;
 
     // `confirm` is kept for older clients, but the vendor can only confirm a
@@ -706,6 +719,34 @@ export const updateBooking = async (req, res) => {
         }
         applyDecision(request, decision);
       }
+    }
+
+    // The client sends the whole list: entries carrying the id of one already
+    // on the booking keep that id and its addedAt, everything else is new.
+    if (Array.isArray(customAddOns)) {
+      const existing = new Map(
+        (booking.customAddOns || []).map((a) => [String(a._id), a])
+      );
+      const before = JSON.stringify(
+        (booking.customAddOns || []).map(customAddOnSignature)
+      );
+      booking.customAddOns = customAddOns.map((addOn) => {
+        const previous = addOn.id ? existing.get(String(addOn.id)) : null;
+        return {
+          ...(previous ? { _id: previous._id, addedAt: previous.addedAt } : {}),
+          name: addOn.name.trim(),
+          addOnType: addOn.addOnType?.trim() || null,
+          category: addOn.category?.trim() || null,
+          subCategory: addOn.subCategory?.trim() || null,
+          price: addOn.price ?? 0,
+          billingUnit: addOn.billingUnit?.trim() || null,
+          quantity: addOn.quantity ?? 1,
+          image: addOn.image || null,
+          details: addOn.details || {},
+        };
+      });
+      const after = JSON.stringify(booking.customAddOns.map(customAddOnSignature));
+      if (before !== after) proposalChanged = true;
     }
 
     // Read before the plan or the price moves — see unattributedReceived and

@@ -217,6 +217,13 @@ CheckoutSessionSchema.post("save", function syncCheckoutRecovery(doc) {
   import("../services/checkoutRecoveryService.js")
     .then(({ syncFromCheckoutSession }) => syncFromCheckoutSession(doc))
     .catch((err) => console.warn("[checkoutRecovery] sync failed:", err.message));
+  // Browsing-campaign conversion attribution (retargetingCampaignService.js)
+  // — same server-only Completed signal, same fire-and-forget rule.
+  if (doc.status === "Completed") {
+    import("../services/retargetingCampaignService.js")
+      .then(({ recordConversionFromCheckout }) => recordConversionFromCheckout(doc))
+      .catch((err) => console.warn("[retargeting] conversion not recorded:", err.message));
+  }
 });
 
 export default mongoose.model("CheckoutSession", CheckoutSessionSchema);

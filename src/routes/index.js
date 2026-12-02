@@ -10,6 +10,7 @@ import customerCompareRoutes from "./customerCompareRoutes.js";
 import customerCartRoutes from "./customerCartRoutes.js";
 import customerCheckoutRoutes from "./customerCheckoutRoutes.js";
 import customerRecoveryRoutes from "./customerRecoveryRoutes.js";
+import customerRetargetingRoutes from "./customerRetargetingRoutes.js";
 import customerPaymentRoutes from "./customerPaymentRoutes.js";
 import customerBookingRoutes from "./customerBookingRoutes.js";
 import customerViewedRoutes from "./customerViewedRoutes.js";
@@ -34,11 +35,15 @@ import { handleInteraktWebhook } from "../controllers/interaktWebhookController.
 import adminVendorRoutes from "./adminVendorRoutes.js";
 import adminPackageRoutes from "./adminPackageRoutes.js";
 import adminBookingRoutes from "./adminBookingRoutes.js";
+import adminPayoutRoutes from "./adminPayoutRoutes.js";
 import adminTemplateRoutes from "./adminTemplateRoutes.js";
 import adminDashboardRoutes from "./adminDashboardRoutes.js";
 import adminHelpRequestRoutes from "./adminHelpRequestRoutes.js";
 import adminCommercialRoutes from "./adminCommercialRoutes.js";
 import adminSupportChatRoutes from "./adminSupportChatRoutes.js";
+import adminEmReplyTemplateRoutes from "./adminEmReplyTemplateRoutes.js";
+import adminCouponRoutes from "./adminCouponRoutes.js";
+import customerCouponRoutes from "./customerCouponRoutes.js";
 import supportChatRoutes from "./supportChatRoutes.js";
 import { slackEvents, slackInteractions } from "../controllers/slackController.js";
 
@@ -104,6 +109,7 @@ router.use("/customer/compare", customerCompareRoutes);
 router.use("/customer/cart", customerCartRoutes);
 router.use("/customer/checkout", customerCheckoutRoutes);
 router.use("/customer/recovery", customerRecoveryRoutes);
+router.use("/customer/retargeting", customerRetargetingRoutes);
 router.use("/customer/payments", customerPaymentRoutes);
 router.use("/customer/viewed", customerViewedRoutes);
 router.use("/customer/payment-methods", customerPaymentMethodRoutes);
@@ -128,11 +134,15 @@ router.use("/ground", groundRoutes);
 router.use("/admin/vendors", adminVendorRoutes);
 router.use("/admin/packages", adminPackageRoutes);
 router.use("/admin/bookings", adminBookingRoutes);
+router.use("/admin/payouts", adminPayoutRoutes);
 router.use("/admin/templates", adminTemplateRoutes);
 router.use("/admin/dashboard", adminDashboardRoutes);
 router.use("/admin/help-requests", adminHelpRequestRoutes);
 router.use("/admin/commercial", adminCommercialRoutes);
 router.use("/admin/support-chats", adminSupportChatRoutes);
+router.use("/admin/em-reply-templates", adminEmReplyTemplateRoutes);
+router.use("/admin/coupons", adminCouponRoutes);
+router.use("/customer/coupons", customerCouponRoutes);
 router.use("/support/chats", supportChatRoutes);
 
 // Slack's Interactivity Request URL ("Mark resolved" on help ticket posts):

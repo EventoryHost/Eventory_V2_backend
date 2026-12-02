@@ -61,13 +61,24 @@ export function promptGate(recovery, { activityAt, now, config }) {
   if (t - activity < config.inactivityMs) return { ok: false, reason: "too_recent" };
   if (t - activity > config.maxAgeMs) return { ok: false, reason: "too_old", retire: true };
 
-  const dismissals = recovery.dismissals || {};
+  return frequencyGate(recovery, { now, config });
+}
+
+/**
+ * Dismissal and impression caps for one prompt record — shared by checkout
+ * recovery and the browsing campaigns (retargetingPolicy.js) so every
+ * campaign type is throttled by the same rules. `config` needs
+ * maxDismissals, dismissCooldownMs, maxImpressions, impressionCooldownMs.
+ */
+export function frequencyGate(record, { now, config }) {
+  const t = now.getTime();
+  const dismissals = record.dismissals || {};
   if ((dismissals.count || 0) >= config.maxDismissals) return { ok: false, reason: "dismissed_max", retire: true };
   if (dismissals.lastDismissedAt && t - new Date(dismissals.lastDismissedAt).getTime() < config.dismissCooldownMs) {
     return { ok: false, reason: "dismiss_cooldown" };
   }
 
-  const impressions = recovery.impressions || {};
+  const impressions = record.impressions || {};
   if ((impressions.count || 0) >= config.maxImpressions) return { ok: false, reason: "impressions_max", retire: true };
   if (impressions.lastShownAt && t - new Date(impressions.lastShownAt).getTime() < config.impressionCooldownMs) {
     return { ok: false, reason: "impression_cooldown" };
