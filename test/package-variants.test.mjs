@@ -515,3 +515,25 @@ test("migration --merge-file: merges only a reviewed, same-vendor plan; bookings
   assert.equal((await pdp(keep.docs[0]._id)).data.variants.length, 2);
   fs.unlinkSync(plan);
 });
+
+test("admin add-variant also serves the package editor's contract (copyFromPackageId → data._id)", async () => {
+  const pkg = await makePackage(vendorA, ["Basic", "Premium"]);
+  const copied = await call("POST", `/admin/packages/group/${pkg.gid}/variants`, {
+    variantType: "Gold", copyFromPackageId: String(pkg.docs[1]._id),
+  });
+  assert.equal(copied.status, 201, JSON.stringify(copied.data));
+  const gold = await Package.findById(copied.data.data._id).lean();
+  assert.equal(String(copied.data.data._id), String(copied.data.data.packageId));
+  assert.equal(gold.packageGroupId, pkg.gid);
+  assert.deepEqual(gold.step2_productsAndPricing.included, ["Premium inclusion A", "Premium inclusion B"], "copied from the chosen variant");
+
+  const foreign = await makePackage(vendorB, ["Solo"]);
+  const wrong = await call("POST", `/admin/packages/group/${pkg.gid}/variants`, {
+    variantType: "Silver", copyFromPackageId: String(foreign.docs[0]._id),
+  });
+  assert.equal(wrong.status, 404, "cannot copy a variant from another package");
+
+  const renamed = await call("PUT", `/admin/packages/group/${pkg.gid}/name`, { packageName: "Renamed Package" });
+  assert.equal(renamed.status, 200);
+  assert.equal((await Package.findById(pkg.docs[0]._id).lean()).step1_eventAndCrew.packageName, "Renamed Package");
+});
