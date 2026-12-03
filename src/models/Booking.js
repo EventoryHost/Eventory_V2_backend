@@ -352,6 +352,27 @@ const SelectedAddOnSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// An add-on the vendor offers on top of the package while answering the
+// customer's requests. The top-level fields are what list screens read;
+// `details` keeps the full add-on exactly as the vendor's package add-on
+// form produced it (vendor-type specific: physicalSpec, materialOptions,
+// spaceDetails, ...).
+const CustomAddOnSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true },
+    addOnType: { type: String, default: null, trim: true },
+    category: { type: String, default: null, trim: true },
+    subCategory: { type: String, default: null, trim: true },
+    price: { type: Number, default: 0, min: 0 },
+    billingUnit: { type: String, default: null, trim: true },
+    quantity: { type: Number, default: 1, min: 1 },
+    image: { type: String, default: null },
+    details: { type: mongoose.Schema.Types.Mixed, default: {} },
+    addedAt: { type: Date, default: Date.now },
+  },
+  { _id: true }
+);
+
 // Same gap/fix as SelectedAddOnSchema above, for choose-N picks instead of
 // add-ons: pricing.itemsAdded only ever kept the rolled-up total, and this
 // schema had no field to carry the actual selections (which items, from
@@ -386,10 +407,20 @@ const BookingSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    // The booked VARIANT's own document _id (each variant is its own Package
+    // document). Kept as the field name every client already reads.
     packageId: {
       type: String,
       ref: "Package",
       required: true,
+    },
+    // The logical package (Package.packageGroupId) the booked variant belongs
+    // to, frozen at booking time — so history can still be grouped by package
+    // after the variant is renamed, deactivated or deleted. Null on bookings
+    // made before 2026-11; migrate_package_groups.mjs backfills them.
+    packageGroupId: {
+      type: String,
+      default: null,
     },
 
     // Reference to the logged-in customer account this booking belongs to.
@@ -586,6 +617,10 @@ const BookingSchema = new mongoose.Schema(
     // entirely until now.
     selectedAddOns: { type: [SelectedAddOnSchema], default: [] },
 
+    // Add-ons the vendor added to this booking from the booking details
+    // screen (step 2 of "Make Your Proposal") — see CustomAddOnSchema.
+    customAddOns: { type: [CustomAddOnSchema], default: [] },
+
     // The choose-N picks actually selected on this booking's line at
     // checkout, carried through cart -> checkout line -> here — see
     // SelectedItemSchema's own comment above for why this was missing
@@ -733,6 +768,8 @@ BookingSchema.pre("save", function stampLifecycle() {
 
 // Compound indexes
 BookingSchema.index({ vendorId: 1, status: 1 });
+// Per-variant booking counts (PDP "Most booked", popular packages).
+BookingSchema.index({ packageId: 1, status: 1 });
 BookingSchema.index({ vendorId: 1, eventDate: 1 });
 // Supports the customer-facing "my bookings" dashboard (active/past/cancelled
 // tabs, sorted/filtered by status or event date) once that endpoint exists.

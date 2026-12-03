@@ -9,6 +9,8 @@ import customerWishlistRoutes from "./customerWishlistRoutes.js";
 import customerCompareRoutes from "./customerCompareRoutes.js";
 import customerCartRoutes from "./customerCartRoutes.js";
 import customerCheckoutRoutes from "./customerCheckoutRoutes.js";
+import customerRecoveryRoutes from "./customerRecoveryRoutes.js";
+import customerRetargetingRoutes from "./customerRetargetingRoutes.js";
 import customerPaymentRoutes from "./customerPaymentRoutes.js";
 import customerBookingRoutes from "./customerBookingRoutes.js";
 import customerViewedRoutes from "./customerViewedRoutes.js";
@@ -26,6 +28,8 @@ import transactionRoutes from "./transactionRoutes.js";
 import redirectRoutes from "./redirectRoutes.js";
 import groundRoutes from "./groundRoutes.js";
 import vendorNotificationRoutes from "./vendorNotificationRoutes.js";
+import customerWhatsAppRoutes from "./customerWhatsAppRoutes.js";
+import { handleInteraktWebhook } from "../controllers/interaktWebhookController.js";
 
 // Admin Routes
 import adminVendorRoutes from "./adminVendorRoutes.js";
@@ -38,6 +42,8 @@ import adminHelpRequestRoutes from "./adminHelpRequestRoutes.js";
 import adminCommercialRoutes from "./adminCommercialRoutes.js";
 import adminSupportChatRoutes from "./adminSupportChatRoutes.js";
 import adminEmReplyTemplateRoutes from "./adminEmReplyTemplateRoutes.js";
+import adminCouponRoutes from "./adminCouponRoutes.js";
+import customerCouponRoutes from "./customerCouponRoutes.js";
 import supportChatRoutes from "./supportChatRoutes.js";
 import { slackEvents, slackInteractions } from "../controllers/slackController.js";
 
@@ -102,12 +108,15 @@ router.use("/customer/wishlist", customerWishlistRoutes);
 router.use("/customer/compare", customerCompareRoutes);
 router.use("/customer/cart", customerCartRoutes);
 router.use("/customer/checkout", customerCheckoutRoutes);
+router.use("/customer/recovery", customerRecoveryRoutes);
+router.use("/customer/retargeting", customerRetargetingRoutes);
 router.use("/customer/payments", customerPaymentRoutes);
 router.use("/customer/viewed", customerViewedRoutes);
 router.use("/customer/payment-methods", customerPaymentMethodRoutes);
 router.use("/customer/bookings", customerBookingRoutes);
 router.use("/customer/chat", customerChatRoutes);
 router.use("/customer/become-vendor", customerBecomeVendorRoutes);
+router.use("/customer/whatsapp-consent", customerWhatsAppRoutes);
 router.use("/auth", authRoutes);
 router.use("/verification", verificationRoutes);
 router.use("/packages", packageRoutes);
@@ -132,6 +141,8 @@ router.use("/admin/help-requests", adminHelpRequestRoutes);
 router.use("/admin/commercial", adminCommercialRoutes);
 router.use("/admin/support-chats", adminSupportChatRoutes);
 router.use("/admin/em-reply-templates", adminEmReplyTemplateRoutes);
+router.use("/admin/coupons", adminCouponRoutes);
+router.use("/customer/coupons", customerCouponRoutes);
 router.use("/support/chats", supportChatRoutes);
 
 // Slack's Interactivity Request URL ("Mark resolved" on help ticket posts):
@@ -141,6 +152,9 @@ router.post("/slack/interactions", slackInteractions);
 // replies in a ticket's thread reach the customer's help chat.
 // https://<backend host>/api/slack/events
 router.post("/slack/events", slackEvents);
+// Interakt's message-status webhook (Developer Settings → Webhooks), signed
+// with INTERAKT_WEBHOOK_SECRET: https://<backend host>/api/webhooks/interakt
+router.post("/webhooks/interakt", handleInteraktWebhook);
 
 export default router;
 

@@ -273,6 +273,53 @@ export const validateChangeRequests = (body) => {
   return { valid: errors.length === 0, errors };
 };
 
+const MAX_CUSTOM_ADD_ONS = 50;
+
+const checkCustomAddOns = (customAddOns, errors) => {
+  if (!Array.isArray(customAddOns)) {
+    errors.push("customAddOns must be an array");
+    return;
+  }
+  if (customAddOns.length > MAX_CUSTOM_ADD_ONS) {
+    errors.push(`customAddOns can hold at most ${MAX_CUSTOM_ADD_ONS} add-ons`);
+  }
+  customAddOns.forEach((addOn, i) => {
+    if (!addOn || typeof addOn !== "object" || Array.isArray(addOn)) {
+      errors.push(`customAddOns[${i}] must be an object`);
+      return;
+    }
+    if (typeof addOn.name !== "string" || !addOn.name.trim()) {
+      errors.push(`customAddOns[${i}].name is required`);
+    }
+    if (
+      addOn.price !== undefined &&
+      addOn.price !== null &&
+      (typeof addOn.price !== "number" || !Number.isFinite(addOn.price) || addOn.price < 0)
+    ) {
+      errors.push(`customAddOns[${i}].price must be a number >= 0`);
+    }
+    if (
+      addOn.quantity !== undefined &&
+      addOn.quantity !== null &&
+      (typeof addOn.quantity !== "number" || !Number.isInteger(addOn.quantity) || addOn.quantity < 1)
+    ) {
+      errors.push(`customAddOns[${i}].quantity must be an integer >= 1`);
+    }
+    if (
+      addOn.details !== undefined &&
+      addOn.details !== null &&
+      (typeof addOn.details !== "object" || Array.isArray(addOn.details))
+    ) {
+      errors.push(`customAddOns[${i}].details must be an object`);
+    }
+    for (const field of ["id", "addOnType", "category", "subCategory", "billingUnit", "image"]) {
+      if (addOn[field] !== undefined && addOn[field] !== null && typeof addOn[field] !== "string") {
+        errors.push(`customAddOns[${i}].${field} must be a string`);
+      }
+    }
+  });
+};
+
 export const validateBookingUpdate = (body) => {
   const errors = [];
   const {
@@ -282,6 +329,7 @@ export const validateBookingUpdate = (body) => {
     paymentMilestones,
     calendarNote,
     confirm,
+    customAddOns,
   } = body;
 
   if (
@@ -290,15 +338,18 @@ export const validateBookingUpdate = (body) => {
     pricing === undefined &&
     paymentMilestones === undefined &&
     calendarNote === undefined &&
-    confirm === undefined
+    confirm === undefined &&
+    customAddOns === undefined
   ) {
     return {
       valid: false,
       errors: [
-        "nothing to update — send changeRequests, customizeRequests, pricing, paymentMilestones, calendarNote or confirm",
+        "nothing to update — send changeRequests, customizeRequests, pricing, paymentMilestones, calendarNote, customAddOns or confirm",
       ],
     };
   }
+
+  if (customAddOns !== undefined) checkCustomAddOns(customAddOns, errors);
 
   if (confirm !== undefined && typeof confirm !== "boolean") {
     errors.push("confirm must be a boolean");
