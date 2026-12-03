@@ -251,7 +251,7 @@ export async function createBookingsFromCheckoutSession(session, payment, option
       // Customer convenience fee for THIS line, frozen from the locked
       // quote — this is a real amount the customer was charged, so it's
       // persisted (not re-derived on read) the same way totalAmount/
-      // paymentMilestones are. See convenienceFeeService.js. `null` when
+      // paymentMilestones are. See cartPricingService.js. `null` when
       // the quote couldn't compute one (no event date at checkout, etc.).
       convenienceFee: quoteLine.convenienceFee ?? null,
       convenienceFeeBreakdown: quoteLine.convenienceFeeBreakdown ?? null,

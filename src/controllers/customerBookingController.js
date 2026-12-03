@@ -270,7 +270,7 @@ export const getBookingDetail = async (req, res) => {
       ...(pricingBreakdown.tax.amount ? [{ label: pricingBreakdown.tax.label, amount: pricingBreakdown.tax.amount, type: "Tax" }] : []),
     ];
     // Convenience fee (platform fee) — a real amount frozen onto the
-    // Booking at creation (see convenienceFeeService.js). It is NOT folded
+    // Booking at creation (from the checkout quote). It is NOT folded
     // into booking.totalAmount (which is the per-line package+addons+GST
     // figure, matching paymentMilestones); it's a separate line, so
     // grandTotal below is the true "what the customer owes in full". null

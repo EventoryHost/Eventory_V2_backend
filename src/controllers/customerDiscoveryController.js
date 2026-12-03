@@ -14,29 +14,40 @@ import { resolveVendorForPackage } from "../utils/resolveVendor.js";
 import { buildGroupFilter, normalizeGroupId } from "../utils/packageGroup.js";
 import { groupAnchor, isSameVendor, loadGroupVariants } from "../services/packageVariantService.js";
 import { getPackageBasePrice } from "../utils/packagePrice.js";
-import { previewPackagePricing } from "../services/commercial/commercialService.js";
+import { computeQuoteForLines } from "../services/cartPricingService.js";
 import { pickPackagesByEventType } from "../utils/eventTypeRanking.js";
 import { getLiveEventCategories } from "../utils/liveEventCategoriesCache.js";
 import { VISIBLE_VENDOR_FILTER, hiddenVendorKeys, visibleVendorIdClause } from "../utils/customerVisibility.js";
 
 /**
- * PDP fee preview. Same `{ configured, fee, reason }` shape the old
- * convenienceFeeService returned, so the frontend keeps working; `fee` is
- * the Eventory Service Fee incl. GST, `displayPrice` the merchandised total.
+ * PDP service-fee preview for one package on one date. Priced by the SAME
+ * function as the cart quote, as a one-line cart: `extras` is the add-ons
+ * the customer has picked, because the fee depends on the line total.
+ * `fee` is the Eventory Service Fee incl. GST, `displayPrice` the
+ * total the cart will show.
  */
-async function serviceFeePreview(pkg, date) {
+async function serviceFeePreview(pkg, date, extras = 0) {
   if (!date) return { configured: false, fee: null, reason: "Pick an event date to see the service fee" };
-  const preview = await previewPackagePricing(pkg, { eventDate: date });
-  const r = preview.modes[preview.defaultMode];
-  if (!r?.serviceFee) return { configured: false, fee: null, reason: "Service fee unavailable for this date" };
+  const quote = await computeQuoteForLines([
+    {
+      lineId: "preview",
+      packageId: pkg._id,
+      vendorId: pkg.vendorId?.id,
+      quantity: 1,
+      selectedAddOns: extras > 0 ? [{ price: extras, quantity: 1 }] : [],
+      eventDetails: { date },
+    },
+  ]);
+  const line = quote?.lines[0];
+  if (!line?.convenienceFeeConfigured) return { configured: false, fee: null, reason: "Service fee unavailable for this date" };
   return {
     configured: true,
-    fee: round2(r.serviceFee.taxableFee + r.serviceFee.gstOnFee),
-    taxableFee: r.serviceFee.taxableFee,
-    gstOnFee: r.serviceFee.gstOnFee,
-    displayPrice: r.customer.displayPrice,
-    bookingMode: preview.defaultMode,
-    bookable: r.status === "APPROVED",
+    fee: line.convenienceFee,
+    taxableFee: line.serviceFeeTaxable,
+    gstOnFee: line.serviceFeeGst,
+    displayPrice: quote.grandTotal,
+    bookingMode: line.bookingMode,
+    bookable: line.commercialStatus === "APPROVED",
     reason: null,
   };
 }
@@ -625,25 +636,17 @@ export const getPackageDetail = async (req, res) => {
     }
     normalizePackagePricing(pkg);
 
-    const { date, guests, time } = req.query;
+    const { date, guests, time, extras } = req.query;
     const [availability, pricingPreview, reviews] = await Promise.all([
       computeAvailability(pkg, { date, guests, time }),
       Promise.resolve(computePricingPreview(pkg, { date, guests })),
       getPdpReviewsSection(pkg),
     ]);
-    // Convenience-fee preview — added 2026-09-10. Uses the same
-    // convenienceFeeService the cart/checkout quote uses, so the PDP shows
-    // a realistic number. Needs an event date (`?date=`), so before one is
-    // picked it comes back `configured:false` with a reason. linePrice here
-    // is the pre-GST package price (base + team & equipment), matching what
-    // the cart line subtotal will be for a plain add-to-cart. The resolved
-    // pkg.vendorId already carries teamSize/bookingsPerYear/experience
-    // (PUBLIC_VENDOR_FIELDS whitelist).
-    // Commercial Engine since 2026-11 (same engine as the cart quote): the
-    // Eventory Service Fee for this package on the chosen date in its
-    // default booking mode. Customer-safe fields only — no commission,
-    // category, PCI or B2B economics leave the server.
-    pricingPreview.convenienceFee = await serviceFeePreview(pkg, date);
+    // Eventory Service Fee for this package on the chosen date in its default
+    // booking mode, priced by the same function as the cart quote (needs
+    // `?date=`). Customer-safe fields only — no commission, category, PCI or
+    // B2B economics leave the server.
+    pricingPreview.convenienceFee = await serviceFeePreview(pkg, date, extras);
 
     // Real "Events done" for the PDP's vendor card: this vendor's bookings that
     // actually reached Completed. Bookings reference the vendor by its public

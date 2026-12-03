@@ -40,8 +40,7 @@ import { getEffectivePackagePrice } from "../utils/packagePrice.js";
  */
 
 // Convenience fee = the Eventory Service Fee from the Commercial Engine
-// (PRD v1.0, src/services/commercial/), REPLACING the 2026-09-10 lookup-table
-// fee (convenienceFeeService.js, now unused). Per vendor line the engine
+// (PRD v1.0, src/services/commercial/). Per vendor line the engine
 // prices: vendor commission, MRER floor, the service fee from its five
 // components, mode floor/ceiling, weak-PCI protection, then picks an
 // attractive customer price inside a 1%-of-B2B corridor and back-solves the
