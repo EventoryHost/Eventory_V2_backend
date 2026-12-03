@@ -9,8 +9,8 @@ import { packageBand, pci as computePci } from "./marketEngine.js";
  * Existing data predates the Commercial Engine, so every input has a
  * defined fallback instead of blocking the sale:
  *   - demand inputs: Vendor.commercial numbers, else the leading integer of
- *     the legacy free-text profile fields (same parse convenienceFeeService
- *     used), else missing -> PROVISIONAL
+ *     the legacy free-text profile fields,
+ *     else missing -> PROVISIONAL
  *   - criticality: EM-approved value, else the legacy per-vendor-type map
  *   - Vendor B2B: Package.commercial.vendorB2BPrice, else the package's
  *     effective price (what the vendor already charges through Eventory)
@@ -19,7 +19,7 @@ import { packageBand, pci as computePci } from "./marketEngine.js";
  *     from bookingSettings (Enquiry -> Quote, Free -> Zero Pay, Token -> Advance)
  */
 
-// Legacy criticality by vendor type (old convenienceFeeService SERVICE_TYPE).
+// Fallback criticality by vendor type.
 const LEGACY_CRITICALITY = {
   PAV: "CRITICAL",
   VenueProvider: "CRITICAL",

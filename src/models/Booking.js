@@ -671,9 +671,9 @@ const BookingSchema = new mongoose.Schema(
     // Customer convenience fee (platform fee, NOT a vendor charge) frozen
     // from the checkout quote at booking-creation time — added 2026-09-10.
     // A real amount the customer paid, so it's stored, not recomputed on
-    // read (the vendor's own attributes / the fee tables could change
-    // later). null when the quote couldn't produce one. See
-    // src/services/convenienceFeeService.js for the calculation.
+    // read (the vendor's own attributes / the commercial rules could change
+    // later). null when the quote couldn't produce one. Calculated by the
+    // Commercial Engine (src/services/commercial/).
     convenienceFee: { type: Number, default: null },
     convenienceFeeBreakdown: { type: mongoose.Schema.Types.Mixed, default: null },
 
