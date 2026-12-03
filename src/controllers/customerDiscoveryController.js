@@ -14,6 +14,7 @@ import { resolveVendorForPackage } from "../utils/resolveVendor.js";
 import { buildGroupFilter } from "../utils/packageGroupFilter.js";
 import { getPackageBasePrice } from "../utils/packagePrice.js";
 import { previewPackagePricing } from "../services/commercial/commercialService.js";
+import { pickPackagesByEventType } from "../utils/eventTypeRanking.js";
 import { getLiveEventCategories } from "../utils/liveEventCategoriesCache.js";
 import { VISIBLE_VENDOR_FILTER, hiddenVendorKeys, visibleVendorIdClause } from "../utils/customerVisibility.js";
 
@@ -390,6 +391,17 @@ export const browsePackages = async (req, res) => {
 // statuses that mean "this booking never went through" are excluded here.
 const EXCLUDED_FROM_POPULARITY_COUNT = ["Declined", "Cancelled"];
 
+// The fields a package card needs.
+const CARD_PACKAGE_FIELDS =
+  "vendorId vendorType variantType packageGroupId packageStatus " +
+  "step1_eventAndCrew.packageName step1_eventAndCrew.eventCategories " +
+  "step1_eventAndCrew.capacity step1_eventAndCrew.duration " +
+  "step2_productsAndPricing.included step2_productsAndPricing.setups " +
+  "step3_policiesAndCharges.packagePricing step3_policiesAndCharges.teamAndEquipment " +
+  "step3_policiesAndCharges.overallPriceOfPackage " +
+  "step3_policiesAndCharges.gstInclusive step3_policiesAndCharges.gstRatePercent " +
+  "step3_policiesAndCharges.guestTiers step4_sampleMedia.media createdAt";
+
 /**
  * @desc Landing page's "Packages Often Booked by our Customers" carousel —
  * previously fully static/hardcoded on the frontend (no backend logic
@@ -427,21 +439,11 @@ export const getPopularPackages = async (req, res) => {
       { $limit: Math.max(limit * 3, 30) },
     ]);
 
-    const PACKAGE_FIELDS =
-      "vendorId vendorType variantType packageGroupId packageStatus " +
-      "step1_eventAndCrew.packageName step1_eventAndCrew.eventCategories " +
-      "step1_eventAndCrew.capacity step1_eventAndCrew.duration " +
-      "step2_productsAndPricing.included step2_productsAndPricing.setups " +
-      "step3_policiesAndCharges.packagePricing step3_policiesAndCharges.teamAndEquipment " +
-      "step3_policiesAndCharges.overallPriceOfPackage " +
-      "step3_policiesAndCharges.gstInclusive step3_policiesAndCharges.gstRatePercent " +
-      "step3_policiesAndCharges.guestTiers step4_sampleMedia.media createdAt";
-
     const rankedIds = ranked.map((r) => r._id);
     const visibleVendor = await visibleVendorIdClause();
     const rankedPackages = rankedIds.length
       ? await Package.find({ _id: { $in: rankedIds }, packageStatus: "Live", ...visibleVendor })
-          .select(PACKAGE_FIELDS)
+          .select(CARD_PACKAGE_FIELDS)
           .lean()
       : [];
 
@@ -469,7 +471,7 @@ export const getPopularPackages = async (req, res) => {
         _id: { $nin: [...usedIds] },
         ...visibleVendor,
       })
-        .select(PACKAGE_FIELDS)
+        .select(CARD_PACKAGE_FIELDS)
         .sort({ createdAt: -1 })
         .limit(limit - packages.length)
         .lean();
@@ -487,6 +489,50 @@ export const getPopularPackages = async (req, res) => {
     return res.status(200).json({ status: "SUCCESS", count: packages.length, usingFallback, packages });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to fetch popular packages", error: error.message });
+  }
+};
+
+/**
+ * @desc Landing carousel: two Live packages for the most-booked event type,
+ * two for the second most-booked, and so on (see utils/eventTypeRanking.js).
+ * Same package/vendor shape as getPopularPackages.
+ */
+export const getPackagesByTopEventTypes = async (req, res) => {
+  try {
+    const { limit, perType } = req.query;
+
+    const [bookingRows, livePackages] = await Promise.all([
+      Booking.aggregate([
+        { $match: { status: { $nin: EXCLUDED_FROM_POPULARITY_COUNT } } },
+        { $group: { _id: { packageId: "$packageId", eventType: "$eventType" }, count: { $sum: 1 } } },
+      ]),
+      Package.find({ packageStatus: "Live", ...(await visibleVendorIdClause()) })
+        .select("packageGroupId step1_eventAndCrew.eventCategories createdAt")
+        .lean(),
+    ]);
+
+    const ids = pickPackagesByEventType({
+      bookings: bookingRows.map((row) => ({ ...row._id, count: row.count })),
+      packages: livePackages,
+      limit,
+      perType,
+    });
+
+    const found = await Package.find({ _id: { $in: ids } }).select(CARD_PACKAGE_FIELDS).lean();
+    const byId = new Map(found.map((pkg) => [String(pkg._id), pkg]));
+    const packages = ids.map((id) => byId.get(id)).filter(Boolean);
+
+    await Promise.all(
+      packages.map(async (pkg) => {
+        pkg.vendorId = await resolveVendorForPackage(pkg.vendorId);
+      })
+    );
+    packages.forEach(normalizePackagePricing);
+    await attachVariantCounts(packages);
+
+    return res.status(200).json({ status: "SUCCESS", count: packages.length, packages });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to fetch packages by event type", error: error.message });
   }
 };
 

@@ -45,6 +45,12 @@ export const popularPackagesQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(30).default(6),
 });
 
+// Landing carousel grouped by the most-booked event types.
+export const topEventTypePackagesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(30).default(12),
+  perType: z.coerce.number().int().min(1).max(6).default(2),
+});
+
 // PDP "Event timing" picker — the date is required (slots are per date).
 export const packageSlotsQuerySchema = z.object({
   date: z.coerce.date(),
