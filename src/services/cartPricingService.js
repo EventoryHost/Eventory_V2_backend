@@ -119,6 +119,24 @@ function computeLineToken(lineTotalInclGst, pkg) {
   };
 }
 
+/** Next ₹100 up — the rule for both a package's total and its token. */
+const roundUpToHundred = (amount) => Math.ceil(round2(amount) / 100) * 100;
+
+/**
+ * The customer's price for one package (price + GST + service fee) is rounded
+ * up to the next ₹100, and the difference is part of the service fee (PM,
+ * 2026-12-03). Done here so the package page, cart, checkout, the charge and
+ * the saved booking all carry the same figure.
+ */
+function roundServiceFee(lineTotalInclGst, serviceFee, gstOnFeePct) {
+  const engineFee = round2(serviceFee.taxableFee + serviceFee.gstOnFee);
+  const total = round2(lineTotalInclGst + engineFee);
+  const roundOff = round2(roundUpToHundred(total) - total);
+  const fee = round2(engineFee + roundOff);
+  const taxableFee = round2(fee / (1 + gstOnFeePct / 100));
+  return { fee, taxableFee, gstOnFee: round2(fee - taxableFee), roundOff };
+}
+
 function computeLineMilestones(lineTotal, pkg, eventDate) {
   const milestones = pkg.paymentMilestones?.milestones || [];
   return milestones.map((m) => {
@@ -298,11 +316,31 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
       rules
     );
     const engineFee = Boolean(priced.serviceFee);
+    const rounded =
+      engineFee && !feeDisabled ? roundServiceFee(lineTotalInclGst, priced.serviceFee, rules.tax.gstOnServiceFeePct) : null;
     const convenience = feeDisabled
       ? { configured: false, fee: null, reason: "Convenience fee is disabled (CONVENIENCE_FEE_DISABLED)" }
       : engineFee
-        ? { configured: true, fee: round2(priced.serviceFee.taxableFee + priced.serviceFee.gstOnFee), reason: null }
+        ? { configured: true, fee: rounded.fee, reason: null }
         : { configured: false, fee: null, reason: customerSafeReasons(priced.reasonCodes).join(", ") };
+
+    // The token is rounded up per package too, so a package shows the same
+    // token on its own page and inside a cart with other packages.
+    if (token.tokenAmount > 0) {
+      token.tokenAmount = Math.min(roundUpToHundred(token.tokenAmount), round2(lineTotalInclGst + (convenience.fee || 0)));
+      token.remaining = round2(lineTotalInclGst - token.tokenAmount);
+    }
+
+    // Booking record: the round-off is Eventory service-fee revenue, so the
+    // frozen economics carry it as well.
+    const snapshot = engineFee ? toSnapshot(priced) : null;
+    if (rounded) {
+      const extra = round2(rounded.taxableFee - priced.serviceFee.taxableFee);
+      snapshot.customer_service_fee_at_booking = rounded.taxableFee;
+      snapshot.platform_revenue_at_booking = round2(snapshot.platform_revenue_at_booking + extra);
+      snapshot.contribution_before_cac = round2(snapshot.contribution_before_cac + extra);
+      snapshot.customer_rounding_adjustment = round2(snapshot.customer_rounding_adjustment + rounded.roundOff);
+    }
 
     return {
       lineId: item.lineId,
@@ -325,8 +363,8 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
       convenienceFee: convenience.fee,
       convenienceFeeConfigured: convenience.configured,
       convenienceFeeReason: convenience.reason,
-      serviceFeeTaxable: convenience.configured ? priced.serviceFee.taxableFee : null,
-      serviceFeeGst: convenience.configured ? priced.serviceFee.gstOnFee : null,
+      serviceFeeTaxable: convenience.configured ? rounded.taxableFee : null,
+      serviceFeeGst: convenience.configured ? rounded.gstOnFee : null,
       // Customer-safe summary only: no category, PCI, commission or B2B.
       convenienceFeeBreakdown: convenience.configured
         ? { engine: "COMMERCIAL_V1", ratePct: priced.serviceFee.finalRate, gstPct: rules.tax.gstOnServiceFeePct }
@@ -338,7 +376,7 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
       // serialized to the customer (see stripCommercialInternals).
       _commercial: engineFee
         ? {
-            ...toSnapshot(priced),
+            ...snapshot,
             bookingMode,
             negotiationMode: priced.inputs.negotiationMode,
             daysToEventAtBooking: priced.inputs.daysToEvent,
@@ -353,8 +391,8 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
             gstOnCommission: priced.settlement.gstOnCommission,
             tcs: priced.settlement.tcs,
             vendorSettlement: priced.settlement.settlement,
-            serviceFeeGst: priced.serviceFee.gstOnFee,
-            customerPrice: priced.customer.displayPrice,
+            serviceFeeGst: rounded ? rounded.gstOnFee : priced.serviceFee.gstOnFee,
+            customerPrice: rounded ? round2(lineTotalInclGst + rounded.fee) : priced.customer.displayPrice,
             cpci: priced.cpci.cpci,
             cpciBand: priced.cpci.band,
             serviceFeeCharged: convenience.configured,
@@ -381,9 +419,9 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
     availableLines.length > 0 && availableLines.every((l) => l.convenienceFeeConfigured);
   const convenienceFeeConfigured = convenienceFee > 0 || convenienceFeeComplete;
 
-  // No order-level round-up any more: each line's convenienceFee already
-  // lands its line on an attractive price point (engine merchandising), so
-  // the total is simply the sum. Kept to the rupee for the payment gateway.
+  // No order-level round-up: each line's convenienceFee already rounds that
+  // package's total up to the next ₹100 (roundServiceFee), so the order total
+  // is simply the sum.
   const grandTotal = round2(Math.max(0, subtotal + gstTotal + convenienceFee - discount));
 
   // A line the engine couldn't approve for its booking mode (Quote below
@@ -407,6 +445,14 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
   // drift" pattern bookingController.js already uses for whole-rupee
   // milestone rounding. (Since the Commercial Engine there's no order-level
   // round-off; the gap is the service fee less any discount.)
+  for (const line of availableLines) {
+    const scheduled = line.milestones.filter((m) => m.amount != null);
+    if (!scheduled.length || !line.convenienceFee) continue;
+    const last = scheduled[scheduled.length - 1];
+    const sum = scheduled.reduce((total, m) => total + m.amount, 0);
+    last.amount = round2(last.amount + line.lineTotalInclGst + line.convenienceFee - sum);
+  }
+
   const allMilestoneAmounts = availableLines.flatMap((l) =>
     l.milestones.map((m) => m.amount).filter((a) => a != null)
   );
@@ -430,21 +476,12 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
   const allTokensConfigured = linesWithToken.length === availableLines.length && availableLines.length > 0;
   const rawTokenAmountTotal = round2(linesWithToken.reduce((sum, l) => sum + (l.token.tokenAmount || 0), 0));
 
-  // Round the advance ("Pay now to confirm") due at booking up to the next
-  // ₹100 — same rule, and the same reason, as grandTotal's own round-off
-  // above: a clean number at the point of payment rather than an odd
-  // percentage-derived figure (e.g. 25% of ₹46,787 = ₹11,696.75). Capped at
-  // grandTotal so rounding up can never ask for more than the whole booking
-  // costs. The gap this creates is pushed into the LAST priced line's own
-  // token.tokenAmount — same "last slot absorbs the drift" reconciliation
-  // the milestone schedule above already uses — so the per-line amount
-  // that actually gets saved onto that line's Booking.totalReceived
-  // (bookingCreationService.js) still sums to the exact amount Cashfree
-  // charges, instead of a display-only rounding that drifts from what's
-  // persisted.
-  const tokenAmountTotal = allTokensConfigured
-    ? Math.min(rawTokenAmountTotal > 0 ? Math.ceil(rawTokenAmountTotal / 100) * 100 : 0, grandTotal)
-    : null;
+  // Each line's token is already rounded up to the next ₹100, so the advance
+  // due at booking is their sum. Capped at grandTotal (a discount can take the
+  // total below it); the gap that creates goes into the LAST token line, so the
+  // per-line amounts saved onto each Booking.totalReceived
+  // (bookingCreationService.js) still sum to what Cashfree charges.
+  const tokenAmountTotal = allTokensConfigured ? Math.min(rawTokenAmountTotal, grandTotal) : null;
   if (allTokensConfigured && tokenAmountTotal !== rawTokenAmountTotal) {
     const tokenRoundOffGap = round2(tokenAmountTotal - rawTokenAmountTotal);
     const lastTokenLine = linesWithToken[linesWithToken.length - 1];

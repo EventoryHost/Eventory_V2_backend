@@ -46,6 +46,7 @@ async function serviceFeePreview(pkg, date, extras = 0) {
     taxableFee: line.serviceFeeTaxable,
     gstOnFee: line.serviceFeeGst,
     displayPrice: quote.grandTotal,
+    tokenAmount: quote.tokenAmountTotal,
     bookingMode: line.bookingMode,
     bookable: line.commercialStatus === "APPROVED",
     reason: null,
