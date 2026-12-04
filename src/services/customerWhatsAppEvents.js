@@ -89,6 +89,17 @@ export const mongoLookups = {
   },
 };
 
+/**
+ * The bookings a payment is about: a milestone payment's one booking, a
+ * combined event payment's bookings (Payment.items), or — when `created` —
+ * the bookings a checkout token payment created.
+ */
+function paymentBookingRefs(payment, { created = true } = {}) {
+  if (payment.bookingId) return [payment.bookingId];
+  if (payment.items?.length) return [...new Set(payment.items.map((i) => String(i.bookingId)))];
+  return created ? payment.createdBookingIds : [];
+}
+
 export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, lookups = mongoLookups, getConfig = whatsappConfig } = {}) {
   // Never rejects: a lookup failing must not surface in the caller.
   const safe = (name, fn) => async (...args) => {
@@ -204,7 +215,7 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
     paymentSucceeded: safe("paymentSucceeded", async (payment) => {
       if (off()) return skippedOff;
       if (payment?.status !== "PAID") return { status: "skipped", reason: "payment_not_paid" };
-      const bookingIds = await lookups.bookingIdsFor(payment.bookingId ? [payment.bookingId] : payment.createdBookingIds);
+      const bookingIds = await lookups.bookingIdsFor(paymentBookingRefs(payment));
       return notify("paymentSuccess", {
         customerId: String(payment.customerId),
         dedupeKey: `paymentSuccess:${payment._id}`,
@@ -222,7 +233,7 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
     paymentFailed: safe("paymentFailed", async (payment) => {
       if (off()) return skippedOff;
       if (payment?.status !== "FAILED") return { status: "skipped", reason: "payment_not_failed" };
-      const bookingIds = payment.bookingId ? await lookups.bookingIdsFor([payment.bookingId]) : [];
+      const bookingIds = await lookups.bookingIdsFor(paymentBookingRefs(payment, { created: false }));
       return notify("paymentFailed", {
         customerId: String(payment.customerId),
         dedupeKey: `paymentFailed:${payment._id}`,

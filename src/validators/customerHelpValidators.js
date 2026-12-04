@@ -107,6 +107,21 @@ export const bookingHelpRequestSchema = z.object({
       /** Safety / no-show: the duty manager is alerted too. */
       urgent: z.boolean().optional(),
       photoUrl: z.string().url().max(500).optional(),
+      /**
+       * Every photo/file the customer attached (Booking Details "Raise a
+       * query", up to 5). photoUrl stays the first image, for the readers
+       * that only know one. Uploaded first, so these are URLs, never bodies.
+       */
+      attachments: z
+        .array(
+          z.object({
+            url: z.string().url().max(500),
+            name: z.string().trim().min(1).max(200),
+            kind: z.enum(["image", "file"]),
+          })
+        )
+        .max(5)
+        .optional(),
       missing: z.array(z.string().trim().max(200)).max(30).optional(),
     })
     .optional(),

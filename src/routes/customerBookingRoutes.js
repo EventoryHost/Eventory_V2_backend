@@ -2,6 +2,7 @@ import express from "express";
 import {
   getBookings,
   getBookingDetail,
+  getBookingGroup,
   cancelBooking,
   getCancellationPreview,
   getInvoicePdf,
@@ -86,6 +87,29 @@ router.get("/", protectCustomer, validateRequest(bookingsQuerySchema, "query"), 
  *       404: { description: Not found (or not owned by this customer) }
  */
 router.get("/:bookingId", protectCustomer, getBookingDetail);
+
+/**
+ * @swagger
+ * /api/customer/bookings/{bookingId}/group:
+ *   get:
+ *     summary: Every booking in this booking's event (one checkout = one event)
+ *     description: |
+ *       Bookings from one checkout share Booking.eventGroupId. A booking
+ *       made outside checkout groups with the customer's other group-less
+ *       bookings of the same event type on the same IST day. Each entry has
+ *       the same shape as GET /{bookingId}; the opened booking is first.
+ *     tags: [Customer Bookings]
+ *     parameters:
+ *       - in: path
+ *         name: bookingId
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: "{ eventGroupId, focalBookingId, bookings: [detail] }" }
+ *       400: { description: Invalid bookingId }
+ *       404: { description: Not found (or not owned by this customer) }
+ */
+router.get("/:bookingId/group", protectCustomer, getBookingGroup);
 
 /**
  * @swagger

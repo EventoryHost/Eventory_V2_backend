@@ -2,6 +2,7 @@ import express from "express";
 import {
   createTokenPayment,
   createMilestonePayment,
+  createEventMilestonePayment,
   handleCashfreeWebhook,
   getPaymentStatus,
   confirmFreeCheckout,
@@ -9,7 +10,11 @@ import {
 } from "../controllers/customerPaymentController.js";
 import { protectCustomer } from "../middlewares/customerAuth.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
-import { createTokenPaymentSchema, createMilestonePaymentSchema } from "../validators/customerPaymentValidators.js";
+import {
+  createTokenPaymentSchema,
+  createMilestonePaymentSchema,
+  createEventMilestonePaymentSchema,
+} from "../validators/customerPaymentValidators.js";
 
 const router = express.Router();
 
@@ -155,6 +160,64 @@ router.post("/confirm-offline", protectCustomer, validateRequest(createTokenPaym
  *       502: { description: Cashfree order creation failed }
  */
 router.post("/milestone", protectCustomer, validateRequest(createMilestonePaymentSchema), createMilestonePayment);
+
+/**
+ * @swagger
+ * /api/customer/payments/event-milestones:
+ *   post:
+ *     summary: Pay several milestones across one event's bookings in ONE Cashfree order
+ *     description: |
+ *       The Booking Details page's single "Pay" for the whole event.
+ *       bookingId is the booking the page was opened with (it picks the
+ *       event group); each listed milestone must be on a booking of that
+ *       group owned by this customer, unpaid, with an amount, and not on a
+ *       Cancelled/Declined booking. The order is priced from the stored
+ *       milestones — the client sends no amounts. On PAID (webhook or the
+ *       status poll) every milestone is credited to its own booking, once.
+ *       Idempotent: the same milestones at the same amounts reuse a
+ *       still-usable pending order.
+ *     tags: [Customer Payments]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [bookingId, milestones]
+ *             properties:
+ *               bookingId: { type: string }
+ *               milestones:
+ *                 type: array
+ *                 minItems: 1
+ *                 maxItems: 50
+ *                 items:
+ *                   type: object
+ *                   required: [bookingId, milestoneId]
+ *                   properties:
+ *                     bookingId: { type: string }
+ *                     milestoneId: { type: string }
+ *               expectedAmount:
+ *                 type: number
+ *                 description: |
+ *                   The total the customer was shown (optional, recommended).
+ *                   If the stored milestones now add up to a different amount,
+ *                   the order is refused with 409 AMOUNT_CHANGED (body carries
+ *                   the current `amount`) — refresh and show it again.
+ *     responses:
+ *       201: { description: New payment order created }
+ *       200: { description: Existing pending/paid payment for the same milestones returned instead }
+ *       400: { description: Bad body, duplicate milestone, or a milestone with no amount }
+ *       404: { description: Booking/milestone not found, or not part of this event }
+ *       409: { description: "A milestone is already paid (code ALREADY_PAID), or the amount changed since it was shown (code AMOUNT_CHANGED)" }
+ *       410: { description: A listed booking is Cancelled/Declined }
+ *       502: { description: Cashfree order creation failed }
+ */
+router.post(
+  "/event-milestones",
+  protectCustomer,
+  validateRequest(createEventMilestonePaymentSchema),
+  createEventMilestonePayment
+);
 
 /**
  * @swagger

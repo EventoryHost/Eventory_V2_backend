@@ -91,6 +91,28 @@ export const istDayRange = (eventDate) => {
   return { start, end: new Date(start.getTime() + DAY_MS), key: `${y}-${pad(m + 1)}-${pad(d)}` };
 };
 
+/**
+ * Mongo filter for every booking in `booking`'s event group, always scoped
+ * to that booking's customer. Bookings from one checkout share eventGroupId;
+ * a booking without one (made outside checkout) groups with the customer's
+ * other group-less bookings of the same event type on the same IST day —
+ * the rule the customer pages used before eventGroupId existed.
+ */
+export const eventGroupFilter = (booking) => {
+  // Without an owner there is nothing safe to group by: customerId null
+  // would match every other walk-in booking in the system.
+  if (!booking.customerId) return { _id: booking._id };
+  const scope = { customerId: booking.customerId };
+  if (booking.eventGroupId) return { ...scope, eventGroupId: booking.eventGroupId };
+  const day = istDayRange(booking.eventDate);
+  return {
+    ...scope,
+    eventGroupId: null,
+    eventType: booking.eventType ?? null,
+    ...(day ? { eventDate: { $gte: day.start, $lt: day.end } } : { _id: booking._id }),
+  };
+};
+
 // "HH:MM" -> minutes past midnight, or null when absent/unparseable.
 const slotMinutes = (t) => {
   const match = /^(\d{1,2}):(\d{2})$/.exec(String(t ?? "").trim());
@@ -437,6 +459,17 @@ const BookingSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+
+    // The customer's EVENT this booking belongs to: every booking created
+    // from one checkout shares that CheckoutSession's _id here. The customer
+    // Booking Details page shows the whole group as one event (each event
+    // type/slot its own section), and the combined event payment
+    // (POST /api/customer/payments/event-milestones) only pays milestones
+    // inside one group. null for bookings made outside checkout (vendor
+    // walk-ins, enquiries, admin) — those fall back to "same customer, same
+    // event type, same IST day" (see eventGroupFilter below). Older checkout
+    // bookings are backfilled by migrate_booking_event_groups.mjs.
+    eventGroupId: { type: String, default: null, index: true },
 
     // Customer info (embedded) — this is the point-in-time snapshot of who
     // booked (same intent as packageSnapshot below): it is NOT kept in sync

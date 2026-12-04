@@ -3,12 +3,16 @@ import mongoose from "mongoose";
 import cashfree from "../config/cashfree.js";
 import Payment from "../models/Payment.js";
 import CheckoutSession from "../models/CheckoutSession.js";
-import Booking from "../models/Booking.js";
+import Booking, { eventGroupFilter } from "../models/Booking.js";
 import { computeContactValidation, computeLinesValidation } from "../services/checkoutValidationService.js";
 import { createBookingsFromCheckoutSession } from "../services/bookingCreationService.js";
-import { applyMilestonePaymentToBooking } from "../services/milestonePaymentService.js";
+import {
+  applyCombinedPaymentToBookings,
+  applyMilestonePaymentToBooking,
+} from "../services/milestonePaymentService.js";
 import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import { normalizePhone } from "../utils/phone.js";
+import { round2 } from "../utils/money.js";
 import { generatePaymentId } from "../utils/generateId.js";
 import { bookingLookupQuery } from "./customerBookingController.js";
 import { findQuoteDrift } from "../services/checkoutQuoteService.js";
@@ -88,6 +92,37 @@ async function reusableExistingPayment(existing) {
   existing.failureReason = "Payment session expired before the customer completed checkout";
   await existing.save();
   return null;
+}
+
+/**
+ * What a Cashfree-confirmed PAID payment does, shared by the webhook and the
+ * status poll's live re-check (whichever lands first). Every branch is
+ * guarded by Payment.bookingCreated so a webhook retry, or the poll landing
+ * right after the webhook, can never apply the same payment twice.
+ */
+async function applyPaidPayment(payment) {
+  if (payment.paymentType === "Combined") {
+    // Several milestones across one event's bookings, each claimed and
+    // credited once (see applyCombinedPaymentToBookings).
+    if (!payment.bookingCreated) await applyCombinedPaymentToBookings(payment);
+    return;
+  }
+  if (payment.bookingId) {
+    // Step 22 milestone payment — pays down an EXISTING Booking, no
+    // CheckoutSession involved. bookingCreated is reused as "applied to its
+    // booking" here (see Payment.js/milestonePaymentService.js comments).
+    if (!payment.bookingCreated) await applyMilestonePaymentToBooking(payment);
+    return;
+  }
+  const session = await CheckoutSession.findById(payment.checkoutSessionId);
+  if (session && session.status !== "Completed") {
+    session.status = "Completed";
+    await session.save();
+  }
+  // Phase 4 Step 19 — creates the bookings for this checkout, once.
+  if (session && !payment.bookingCreated) {
+    await createBookingsFromCheckoutSession(session, payment);
+  }
 }
 
 function isValidWebhookSignature(rawBody, timestamp, signature) {
@@ -422,6 +457,186 @@ export const createMilestonePayment = async (req, res) => {
   }
 };
 
+// "₹50,450.20" / "₹47,500" — the same exact-to-the-paisa form the customer pages show.
+const formatInr = (n) => {
+  const v = round2(n);
+  const fractional = Math.round(v * 100) % 100 !== 0;
+  return `₹${v.toLocaleString("en-IN", { minimumFractionDigits: fractional ? 2 : 0, maximumFractionDigits: 2 })}`;
+};
+
+// The most milestones one combined order may pay — far above any real event.
+const MAX_COMBINED_ITEMS = 50;
+
+const itemKey = (bookingId, milestoneId) => `${bookingId}:${milestoneId}`;
+
+/**
+ * @desc One Cashfree order for several payment milestones across the
+ * bookings of ONE customer event — the Booking Details page's single "Pay"
+ * for the whole event (customer redesign, 2026-12-03).
+ * @route POST /api/customer/payments/event-milestones
+ * @body { bookingId, milestones: [{ bookingId, milestoneId }] }
+ *
+ * `bookingId` is the booking the page was opened with; it picks the event
+ * group (Booking.eventGroupFilter). Every listed milestone must be on a
+ * booking of that same group owned by this customer, not Cancelled or
+ * Declined, not already Received, and have an amount. The client never
+ * sends amounts — the order is priced from the stored milestones, and each
+ * item's price is frozen on the Payment so the webhook credits exactly what
+ * was charged.
+ *
+ * Idempotent like /milestone: a still-usable PENDING (or PAID) combined
+ * order for exactly the same milestones at exactly the same amounts is
+ * returned instead of minting a second one.
+ */
+export const createEventMilestonePayment = async (req, res) => {
+  try {
+    const { bookingId, milestones, expectedAmount } = req.body;
+
+    const query = bookingLookupQuery(bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+    const focal = await Booking.findOne(query);
+    if (!focal) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+
+    const wanted = new Map();
+    for (const m of milestones) wanted.set(itemKey(m.bookingId, m.milestoneId), m);
+    if (wanted.size !== milestones.length) {
+      return res.status(400).json({ status: "FAILED", message: "The same milestone is listed twice" });
+    }
+    if (wanted.size > MAX_COMBINED_ITEMS) {
+      return res.status(400).json({ status: "FAILED", message: `At most ${MAX_COMBINED_ITEMS} milestones can be paid at once` });
+    }
+
+    // The whole group, scoped to this customer twice over (see getBookingGroup).
+    const group = await Booking.find({ ...eventGroupFilter(focal), customerId: req.customer._id });
+    const byAnyId = new Map();
+    for (const b of group) {
+      byAnyId.set(String(b._id), b);
+      byAnyId.set(b.bookingId, b);
+    }
+
+    const items = [];
+    for (const m of milestones) {
+      const booking = byAnyId.get(String(m.bookingId));
+      if (!booking) {
+        return res.status(404).json({ status: "FAILED", message: `Booking ${m.bookingId} is not part of this event` });
+      }
+      if (["Cancelled", "Declined"].includes(booking.status)) {
+        return res.status(410).json({ status: "FAILED", message: `Booking ${booking.bookingId} is ${booking.status.toLowerCase()} — no further payment is due on it` });
+      }
+      const milestone = booking.paymentMilestones.id(m.milestoneId);
+      if (!milestone) {
+        return res.status(404).json({ status: "FAILED", message: `Milestone not found on booking ${booking.bookingId}` });
+      }
+      if (milestone.status === "Received") {
+        return res.status(409).json({ status: "FAILED", code: "ALREADY_PAID", message: `"${milestone.title}" on booking ${booking.bookingId} is already paid` });
+      }
+      if (!milestone.amount || milestone.amount <= 0) {
+        return res.status(400).json({ status: "FAILED", message: `"${milestone.title}" on booking ${booking.bookingId} has no amount due` });
+      }
+      items.push({
+        bookingId: String(booking._id),
+        milestoneId: String(milestone._id),
+        title: milestone.title,
+        amount: round2(milestone.amount),
+      });
+    }
+    // A stable order makes the reuse check below independent of how the
+    // client happened to list them.
+    items.sort((a, b) => itemKey(a.bookingId, a.milestoneId).localeCompare(itemKey(b.bookingId, b.milestoneId)));
+    const amount = round2(items.reduce((sum, i) => sum + i.amount, 0));
+    const signature = items.map((i) => `${itemKey(i.bookingId, i.milestoneId)}=${i.amount}`).join("|");
+
+    // Never charge a figure the customer wasn't shown.
+    if (expectedAmount != null && Math.abs(round2(expectedAmount) - amount) >= 0.01) {
+      return res.status(409).json({
+        status: "FAILED",
+        code: "AMOUNT_CHANGED",
+        message: `This payment is now ${formatInr(amount)}, not ${formatInr(expectedAmount)}`,
+        amount,
+      });
+    }
+
+    const candidates = await Payment.find({
+      customerId: req.customer._id,
+      paymentType: "Combined",
+      status: { $in: ["PENDING", "PAID"] },
+      "items.bookingId": items[0].bookingId,
+    }).sort({ createdAt: -1 });
+    const sameOrder = candidates.find(
+      (p) => p.items.map((i) => `${itemKey(i.bookingId, i.milestoneId)}=${i.amount}`).join("|") === signature
+    );
+    const existing = sameOrder ? await reusableExistingPayment(sameOrder) : null;
+    if (existing) {
+      return res.status(200).json({
+        status: "SUCCESS",
+        message: existing.status === "PAID" ? "These milestones are already paid" : "Reusing an existing pending payment",
+        paymentId: existing._id,
+        cfOrderId: existing.cfOrderId,
+        paymentSessionId: existing.cfPaymentSessionId,
+        amount: existing.amount,
+        paymentStatus: existing.status,
+      });
+    }
+
+    const cfOrderId = generatePaymentId();
+    const label = items.length === 1 ? items[0].title : `${items.length} payments for your event`;
+    const payment = await Payment.create({
+      customerId: req.customer._id,
+      paymentType: "Combined",
+      milestoneLabel: label,
+      eventGroupId: focal.eventGroupId ?? null,
+      items,
+      amount,
+      cfOrderId,
+      idempotencyKey: `combined:${String(focal._id)}:${cfOrderId}`,
+      status: "PENDING",
+    });
+
+    const rawPhone = normalizePhone(focal.customer?.phone);
+    try {
+      const response = await cashfree.PGCreateOrder({
+        order_id: cfOrderId,
+        order_amount: amount,
+        order_currency: "INR",
+        customer_details: {
+          customer_id: req.customer.id,
+          customer_phone: rawPhone ? rawPhone.slice(-10) : "0000000000",
+          customer_email: focal.customer?.email || undefined,
+          customer_name: focal.customer?.name || undefined,
+        },
+        order_meta: { return_url: buildPaymentReturnUrl(payment._id) },
+        // Cashfree caps tag values, so the per-booking detail lives on the
+        // Payment, not here.
+        order_tags: {
+          paymentType: "Combined",
+          bookingId: String(focal._id),
+          itemCount: String(items.length),
+        },
+      });
+
+      payment.cfPaymentSessionId = response.data?.payment_session_id || null;
+      await payment.save();
+
+      return res.status(201).json({
+        status: "SUCCESS",
+        message: "Payment order created",
+        paymentId: payment._id,
+        cfOrderId: payment.cfOrderId,
+        paymentSessionId: payment.cfPaymentSessionId,
+        amount: payment.amount,
+        paymentStatus: payment.status,
+      });
+    } catch (cfError) {
+      payment.status = "FAILED";
+      payment.failureReason = cfError?.response?.data?.message || cfError.message;
+      await payment.save();
+      return res.status(502).json({ status: "FAILED", message: "Cashfree order creation failed", error: payment.failureReason });
+    }
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to create the event payment", error: error.message });
+  }
+};
+
 /**
  * @desc Cashfree webhook receiver — PUBLIC (Cashfree calls this directly,
  * no customer session). Verifies the signature cryptographically before
@@ -477,28 +692,7 @@ export const handleCashfreeWebhook = async (req, res) => {
       payment.paidAt = new Date();
       await payment.save();
 
-      if (payment.bookingId) {
-        // Step 22 milestone payment — pays down an EXISTING Booking, no
-        // CheckoutSession involved. bookingCreated is reused as "applied
-        // to its booking" here (see Payment.js/milestonePaymentService.js
-        // comments) so a webhook retry can never double-credit the same
-        // milestone.
-        if (!payment.bookingCreated) {
-          await applyMilestonePaymentToBooking(payment);
-        }
-      } else {
-        const session = await CheckoutSession.findById(payment.checkoutSessionId);
-        if (session && session.status !== "Completed") {
-          session.status = "Completed";
-          await session.save();
-        }
-        // Phase 4 Step 19 — bookingCreated guards against a Cashfree webhook
-        // retry (or a GET poll landing right after) creating the same
-        // booking twice; this branch only runs once per Payment ever.
-        if (session && !payment.bookingCreated) {
-          await createBookingsFromCheckoutSession(session, payment);
-        }
-      }
+      await applyPaidPayment(payment);
       // Cashfree confirmed it (PGFetchOrder above). Keyed by payment, so the
       // status poll confirming the same payment adds nothing.
       customerWhatsApp.paymentSucceeded(payment);
@@ -548,20 +742,7 @@ export const getPaymentStatus = async (req, res) => {
           payment.paidAt = new Date();
           await payment.save();
 
-          if (payment.bookingId) {
-            if (!payment.bookingCreated) {
-              await applyMilestonePaymentToBooking(payment);
-            }
-          } else {
-            const session = await CheckoutSession.findById(payment.checkoutSessionId);
-            if (session && session.status !== "Completed") {
-              session.status = "Completed";
-              await session.save();
-            }
-            if (session && !payment.bookingCreated) {
-              await createBookingsFromCheckoutSession(session, payment);
-            }
-          }
+          await applyPaidPayment(payment);
           customerWhatsApp.paymentSucceeded(payment);
         } else if (["EXPIRED", "TERMINATED", "TERMINATION_REQUESTED"].includes(orderStatus)) {
           payment.status = "FAILED";
@@ -596,7 +777,9 @@ export const getPaymentStatus = async (req, res) => {
       status: "SUCCESS",
       paymentId: payment._id,
       checkoutSessionId: payment.checkoutSessionId,
-      bookingId: payment.bookingId,
+      // A Combined payment has no single booking: the first one it paid,
+      // so the return page can go back to that event's Booking Details.
+      bookingId: payment.bookingId ?? payment.items?.[0]?.bookingId ?? null,
       // Populated once createBookingsFromCheckoutSession has actually run
       // (webhook or the live-recheck above, whichever fires first) — see
       // Payment.js's own comment. Empty array until then; the frontend's

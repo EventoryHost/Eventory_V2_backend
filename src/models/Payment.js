@@ -48,7 +48,9 @@ const PaymentSchema = new mongoose.Schema(
     checkoutSessionId: { type: String, ref: "CheckoutSession", default: null, index: true },
     customerId: { type: String, ref: "Customer", required: true, index: true },
 
-    paymentType: { type: String, enum: ["Token", "Remaining", "Milestone"], required: true },
+    // "Combined" (2026-12-03): one Cashfree order paying several milestones
+    // across the bookings of ONE customer event — see `items` below.
+    paymentType: { type: String, enum: ["Token", "Remaining", "Milestone", "Combined"], required: true },
     milestoneLabel: { type: String, default: null }, // set only when paymentType:"Milestone"/"Remaining"
 
     // Step 22 only — which existing Booking (and which of its
@@ -93,6 +95,35 @@ const PaymentSchema = new mongoose.Schema(
     // after a Cashfree redirect since the browser only comes back with a
     // paymentId, not booking data.
     createdBookingIds: { type: [{ type: String, ref: "Booking" }], default: [] },
+
+    // ─── Combined event payment (paymentType "Combined") ───
+    // POST /api/customer/payments/event-milestones: the Booking Details
+    // page's one "Pay" for the whole event. bookingId/milestoneId above stay
+    // null; instead every milestone this order pays is listed here with the
+    // amount it was priced at when the order was made. All bookings share
+    // eventGroupId (Booking.eventGroupFilter). `appliedAt` is stamped per
+    // item once the PAID order has been credited to that booking, so a
+    // webhook retry, or the status poll racing the webhook, can never
+    // credit the same milestone twice. bookingCreated flips true once every
+    // item is applied.
+    eventGroupId: { type: String, default: null, index: true },
+    items: {
+      type: [
+        new mongoose.Schema(
+          {
+            bookingId: { type: String, ref: "Booking", required: true }, // Booking._id
+            milestoneId: { type: String, required: true },
+            title: { type: String, default: null },
+            amount: { type: Number, required: true, min: 0 },
+            appliedAt: { type: Date, default: null },
+            // Set with appliedAt — see applyCombinedPaymentToBookings.
+            outcome: { type: String, enum: ["credited", "already_paid", "missing", "error", null], default: null },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
   },
   {
     timestamps: true,
