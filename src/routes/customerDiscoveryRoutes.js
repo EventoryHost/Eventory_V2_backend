@@ -11,6 +11,7 @@ import {
   getPackageServiceability,
   getPackageSlots,
   getPopularPackages,
+  getPackagesByTopEventTypes,
   getServiceableCities,
   suggestLocations,
   getVendorDetail,
@@ -27,6 +28,7 @@ import {
   packageDetailQuerySchema,
   packageSlotsQuerySchema,
   popularPackagesQuerySchema,
+  topEventTypePackagesQuerySchema,
   reviewsQuerySchema,
 } from "../validators/customerDiscoveryValidators.js";
 
@@ -198,6 +200,25 @@ router.get("/location/suggest", publicBrowseLimiter, suggestLocations);
  *       400: { description: Invalid query parameters }
  */
 router.get("/packages/popular", publicBrowseLimiter, validateRequest(popularPackagesQuerySchema, "query"), getPopularPackages);
+
+/**
+ * @swagger
+ * /api/customer/packages/top-event-types:
+ *   get:
+ *     summary: Packages for the most-booked event types
+ *     description: |
+ *       Public, read-only. `perType` Live packages for the most-booked event
+ *       type, then the next, and so on, up to `limit`. Same package shape as
+ *       GET /packages/popular.
+ *     tags: [Customer Discovery]
+ *     parameters:
+ *       - { in: query, name: limit, schema: { type: integer, default: 12, maximum: 30 } }
+ *       - { in: query, name: perType, schema: { type: integer, default: 2, maximum: 6 } }
+ *     responses:
+ *       200: { description: Packages grouped by event type, most-booked type first }
+ *       400: { description: Invalid query parameters }
+ */
+router.get("/packages/top-event-types", publicBrowseLimiter, validateRequest(topEventTypePackagesQuerySchema, "query"), getPackagesByTopEventTypes);
 
 /**
  * @swagger

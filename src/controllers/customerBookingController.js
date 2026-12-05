@@ -73,7 +73,7 @@ const STATUS_BY_TAB = {
 // nothing vendor-private is exposed by carrying them here.
 const BOOKING_LIST_FIELDS =
   "bookingId vendorId packageId eventType eventDate location packageSnapshot paymentType status " +
-  "totalAmount totalReceived createdAt changeRequests customizeRequests confirmedAt proposalResponse " +
+  "totalAmount convenienceFee totalReceived createdAt changeRequests customizeRequests confirmedAt proposalResponse " +
   "proposalVersion cancelledBy";
 
 /**
@@ -208,7 +208,9 @@ export const getBookings = async (req, res) => {
       // place of the raw id, or null when no vendor can be found (a
       // missing vendor must not 500 the list).
       vendorId: vendorsById.get(String(b.vendorId)) || null,
-      amountDue: Math.max(0, (b.totalAmount || 0) - (b.totalReceived || 0)),
+      // Same basis as the booking detail: the total includes the service fee.
+      grandTotal: round2((b.totalAmount || 0) + (b.convenienceFee || 0)),
+      amountDue: Math.max(0, round2((b.totalAmount || 0) + (b.convenienceFee || 0) - (b.totalReceived || 0))),
     }));
 
     return res.status(200).json({
@@ -265,7 +267,7 @@ async function buildBookingDetail(stored) {
     ...(pricingBreakdown.tax.amount ? [{ label: pricingBreakdown.tax.label, amount: pricingBreakdown.tax.amount, type: "Tax" }] : []),
   ];
   // Convenience fee (platform fee) — a real amount frozen onto the
-  // Booking at creation (see convenienceFeeService.js). It is NOT folded
+  // Booking at creation (from the checkout quote). It is NOT folded
   // into booking.totalAmount (which is the per-line package+addons+GST
   // figure, matching paymentMilestones); it's a separate line, so
   // grandTotal below is the true "what the customer owes in full". null
