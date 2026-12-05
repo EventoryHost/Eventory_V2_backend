@@ -16,6 +16,7 @@ import { round2 } from "../utils/money.js";
 import { generatePaymentId } from "../utils/generateId.js";
 import { bookingLookupQuery } from "./customerBookingController.js";
 import { findQuoteDrift } from "../services/checkoutQuoteService.js";
+import { pendingChargesGate } from "../services/extraChargeService.js";
 
 /**
  * Cashfree Payment Gateway integration — Phase 4 Step 18. Researched from
@@ -355,6 +356,17 @@ export const createMilestonePayment = async (req, res) => {
       return res.status(400).json({ status: "FAILED", message: "This milestone has no amount due" });
     }
 
+    // Not the payment that settles the package while an extra charge on the
+    // event still waits for the customer's answer (extraChargeService.js).
+    const group = await Booking.find({ ...eventGroupFilter(booking), customerId: req.customer._id });
+    const blocked = pendingChargesGate(
+      group.some((b) => String(b._id) === String(booking._id)) ? group : [...group, booking],
+      new Map([[String(booking._id), new Set([String(milestone._id)])]])
+    );
+    if (blocked) {
+      return res.status(blocked.status).json({ status: "FAILED", code: blocked.code, message: blocked.message, pendingCharges: blocked.count });
+    }
+
     // Idempotency: same pattern as /token — a PENDING or PAID payment
     // already exists for this exact (booking, milestone), return it rather
     // than minting a second Cashfree order.
@@ -540,6 +552,18 @@ export const createEventMilestonePayment = async (req, res) => {
         amount: round2(milestone.amount),
       });
     }
+    // Not the payment that settles a package while an extra charge on the
+    // event still waits for the customer's answer (extraChargeService.js).
+    const orderByBooking = new Map();
+    for (const item of items) {
+      if (!orderByBooking.has(item.bookingId)) orderByBooking.set(item.bookingId, new Set());
+      orderByBooking.get(item.bookingId).add(item.milestoneId);
+    }
+    const blocked = pendingChargesGate(group, orderByBooking);
+    if (blocked) {
+      return res.status(blocked.status).json({ status: "FAILED", code: blocked.code, message: blocked.message, pendingCharges: blocked.count });
+    }
+
     // A stable order makes the reuse check below independent of how the
     // client happened to list them.
     items.sort((a, b) => itemKey(a.bookingId, a.milestoneId).localeCompare(itemKey(b.bookingId, b.milestoneId)));

@@ -40,6 +40,26 @@ const WebhookEventSchema = new mongoose.Schema(
   { _id: false }
 );
 
+/**
+ * The team's record of settling a paid amount that could not be credited to
+ * a milestone (a double payment, or a milestone that no longer exists).
+ * Nothing here moves money: the refund itself is made in Cashfree and its
+ * reference noted. Written once.
+ */
+const SettlementSchema = new mongoose.Schema(
+  {
+    // refunded           — returned to the customer (reference = Cashfree refund id)
+    // credited_manually  — applied by hand to another instalment
+    // no_action          — nothing owed after checking (note says why)
+    action: { type: String, enum: ["refunded", "credited_manually", "no_action"], required: true },
+    reference: { type: String, default: null },
+    note: { type: String, required: true },
+    by: { type: String, default: null }, // admin name, self-declared until admin login exists
+    at: { type: Date, required: true },
+  },
+  { _id: false }
+);
+
 const PaymentSchema = new mongoose.Schema(
   {
     // Required for the checkout-time "Token" flow; null for a Step 22
@@ -106,6 +126,13 @@ const PaymentSchema = new mongoose.Schema(
     // webhook retry, or the status poll racing the webhook, can never
     // credit the same milestone twice. bookingCreated flips true once every
     // item is applied.
+    // A single-milestone payment ("Milestone"/"Remaining") that could not be
+    // credited: its milestone was already paid some other way (the customer
+    // paid twice and is owed this amount) or no longer exists. null when it
+    // was credited (bookingCreated) or hasn't been applied yet.
+    applyOutcome: { type: String, enum: ["already_paid", "missing", null], default: null },
+    settlement: { type: SettlementSchema, default: null },
+
     eventGroupId: { type: String, default: null, index: true },
     items: {
       type: [
@@ -118,6 +145,9 @@ const PaymentSchema = new mongoose.Schema(
             appliedAt: { type: Date, default: null },
             // Set with appliedAt — see applyCombinedPaymentToBookings.
             outcome: { type: String, enum: ["credited", "already_paid", "missing", "error", null], default: null },
+            // How the team settled an outcome other than "credited" — see
+            // GET /api/admin/payments/needs-settlement.
+            settlement: { type: SettlementSchema, default: null },
           },
           { _id: false }
         ),

@@ -482,3 +482,87 @@ test("regression: POST /milestone + PAID webhook still credits exactly one miles
   assert.equal(status.data.paymentType, "Milestone");
   assert.equal(status.data.bookingId, String(a._id));
 });
+
+// ── GET/POST /admin/payments — double payments needing settlement ──────────
+
+test("settlement: a combined item paid twice is listed, settled once, then drops off the open list", async () => {
+  const { customer, auth } = await customerToken();
+  const group = new mongoose.Types.ObjectId().toString();
+  const a = await makeBooking(customer, { eventGroupId: group });
+  const b = await makeBooking(customer, { eventGroupId: group, eventType: "Mehndi" });
+  const res = await call("POST", `/customer/payments/event-milestones`, { bookingId: a.bookingId, milestones: [ref(a, "Payment 2"), ref(b, "Payment 2")] }, auth);
+  await Booking.updateOne(
+    { _id: b._id, "paymentMilestones._id": milestone(b, "Payment 2")._id },
+    { $set: { "paymentMilestones.$.status": "Received", totalReceived: 18000 } }
+  );
+  orders.get(res.data.cfOrderId).status = "PAID";
+  await signedWebhook(res.data.cfOrderId);
+
+  const list = await call("GET", `/admin/payments/needs-settlement`);
+  assert.equal(list.status, 200, JSON.stringify(list.data));
+  const row = list.data.data.find((r) => r.paymentId === res.data.paymentId);
+  assert.ok(row, "the double payment is listed");
+  assert.equal(row.outcome, "already_paid");
+  assert.equal(row.amount, 8000);
+  assert.equal(row.bookingId, b.bookingId);
+  assert.equal(row.milestone.status, "Received");
+  assert.ok(!list.data.data.some((r) => r.paymentId === res.data.paymentId && r.bookingId === a.bookingId), "the credited item is not listed");
+  assert.ok(list.data.owed >= 8000);
+
+  const mId = String(milestone(b, "Payment 2")._id);
+  const bad = await call("POST", `/admin/payments/${res.data.paymentId}/settle`, { action: "refunded", note: "x" });
+  assert.equal(bad.status, 400, "note too short / no milestoneId");
+  const noItem = await call("POST", `/admin/payments/${res.data.paymentId}/settle`, { action: "refunded", note: "Refunded in Cashfree" });
+  assert.equal(noItem.status, 400, "a combined payment needs milestoneId");
+  const credited = await call("POST", `/admin/payments/${res.data.paymentId}/settle`, {
+    milestoneId: String(milestone(a, "Payment 2")._id), action: "refunded", note: "Refunded in Cashfree",
+  });
+  assert.equal(credited.status, 409);
+  assert.equal(credited.data.code, "NOTHING_TO_SETTLE");
+
+  const ok = await call("POST", `/admin/payments/${res.data.paymentId}/settle`, {
+    milestoneId: mId, action: "refunded", reference: "cf_refund_123", note: "Refunded in Cashfree", adminName: "Ops",
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.data[0].settlement.action, "refunded");
+  assert.equal(ok.data.data[0].settlement.reference, "cf_refund_123");
+  const again = await call("POST", `/admin/payments/${res.data.paymentId}/settle`, { milestoneId: mId, action: "no_action", note: "second try" });
+  assert.equal(again.status, 409);
+  assert.equal(again.data.code, "ALREADY_SETTLED");
+
+  const open = await call("GET", `/admin/payments/needs-settlement`);
+  assert.ok(!open.data.data.some((r) => r.paymentId === res.data.paymentId), "settled rows leave the open list");
+  const settled = await call("GET", `/admin/payments/needs-settlement?status=settled`);
+  assert.ok(settled.data.data.some((r) => r.paymentId === res.data.paymentId));
+  const bogus = await call("GET", `/admin/payments/needs-settlement?status=nope`);
+  assert.equal(bogus.status, 400);
+
+  // Money untouched by settling.
+  assert.equal((await Booking.findById(b._id)).totalReceived, 18000);
+});
+
+test("settlement: a single-instalment payment landing on an already-paid instalment is flagged once", async () => {
+  const { customer, auth } = await customerToken();
+  const a = await makeBooking(customer);
+  const res = await call("POST", `/customer/payments/milestone`, ref(a, "Payment 2"), auth);
+  assert.equal(res.status, 201, JSON.stringify(res.data));
+  await Booking.updateOne(
+    { _id: a._id, "paymentMilestones._id": milestone(a, "Payment 2")._id },
+    { $set: { "paymentMilestones.$.status": "Received", totalReceived: 18000 } }
+  );
+  orders.get(res.data.cfOrderId).status = "PAID";
+  await signedWebhook(res.data.cfOrderId);
+  await signedWebhook(res.data.cfOrderId);
+
+  assert.equal((await Booking.findById(a._id)).totalReceived, 18000, "not credited twice");
+  const p = await Payment.findById(res.data.paymentId).lean();
+  assert.equal(p.applyOutcome, "already_paid");
+  const list = await call("GET", `/admin/payments/needs-settlement`);
+  const rows = list.data.data.filter((r) => r.paymentId === res.data.paymentId);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].amount, 8000);
+  const ok = await call("POST", `/admin/payments/${res.data.paymentId}/settle`, { action: "credited_manually", note: "Moved to the final payment" });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  const again = await call("POST", `/admin/payments/${res.data.paymentId}/settle`, { action: "refunded", note: "again" });
+  assert.equal(again.data.code, "ALREADY_SETTLED");
+});

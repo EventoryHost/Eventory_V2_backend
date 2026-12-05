@@ -12,7 +12,9 @@
     "test:variants": "node --test test/package-variants.test.mjs",
     "migrate:package-groups": "node migrate_package_groups.mjs",
     "test:whatsapp": "node --test \"test/whatsapp/*.test.mjs\"",
-    "test:event-groups": "node --test --test-timeout=240000 test/event-group-payments.test.mjs"
+    "test:event-groups": "node --test --test-timeout=240000 test/event-group-payments.test.mjs",
+    "test:extra-charges": "node --test --test-timeout=240000 test/extra-charges.test.mjs",
+    "test:route-auth": "node --test --test-timeout=240000 test/route-auth.test.mjs"
   },
   "keywords": [],
   "author": "",

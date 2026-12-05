@@ -19,6 +19,7 @@ import {
 import AreaWaitlist from "../models/AreaWaitlist.js";
 import Booking from "../models/Booking.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
+import { holdCharge, saveCharge, snapshot as chargeSnapshot } from "../services/extraChargeService.js";
 import { contextFromDeal, notifyVendor } from "../services/vendorNotificationService.js";
 import HelpConversation from "../models/HelpConversation.js";
 import { lookupArea } from "../services/areaLookupService.js";
@@ -489,6 +490,28 @@ export const createBookingHelpRequest = async (req, res) => {
     const emId = emBooking?.assignedEmId || null;
     // Event-day problem reports carry their own GRV refs.
     const report = b.report ?? null;
+
+    // "Ask about this charge": the charge must still be waiting for the
+    // customer — checked before a ticket is made, held once it exists.
+    let chargeLine = null;
+    if (report?.extraChargeId) {
+      if (!report.packageRef) {
+        return res.status(400).json({ success: false, message: "Say which booking the charge is on (report.packageRef)" });
+      }
+      const onBooking = bookings.find((x) => x.bookingId === report.packageRef);
+      const charge = (onBooking?.extraCharges || []).find((c) => String(c._id) === report.extraChargeId);
+      if (!charge) return res.status(404).json({ success: false, message: "Extra charge not found" });
+      if (charge.status !== "Pending") {
+        return res.status(409).json({
+          success: false,
+          code: "CHARGE_NOT_OPEN",
+          chargeStatus: charge.status,
+          message: charge.status === "OnHold" ? "You've already asked about this charge." : `This charge is already ${charge.status.toLowerCase()}.`,
+        });
+      }
+      chargeLine = `Charge: ${charge.title} · ₹${Number(charge.total).toLocaleString("en-IN", { maximumFractionDigits: 2 })} (incl. GST) · on hold until sorted`;
+    }
+
     const ticket = report ? await nextGrievance() : await nextTicket();
     const enquiry = await ChatEnquiry.create({
       ticket,
@@ -509,7 +532,11 @@ export const createBookingHelpRequest = async (req, res) => {
       city: first.location || null,
       replyMode: "reply-here",
       pageUrl: b.pageUrl || null,
-      transcript: [...(b.transcript || []), ...(b.details || []).map((d) => `Detail: ${d}`)].slice(-20),
+      transcript: [
+        ...(b.transcript || []),
+        ...(b.details || []).map((d) => `Detail: ${d}`),
+        ...(chargeLine ? [chargeLine] : []),
+      ].slice(-20),
       status: "STEP_8_HANDOFF",
       createdOffHours: isOffHours(),
     });
@@ -543,13 +570,42 @@ export const createBookingHelpRequest = async (req, res) => {
       via: "help_request",
     });
 
+    // The charge goes on hold with this ticket: not payable until Eventory
+    // approves or removes it. If it changed in the meantime (approved a
+    // moment ago), the ticket still stands and the answer says so.
+    let chargeHold = null;
+    if (report?.extraChargeId) {
+      try {
+        const doc = await Booking.findOne({ customerId: customer._id, bookingId: report.packageRef });
+        const charge = doc?.extraCharges.id(report.extraChargeId);
+        const loaded = charge && chargeSnapshot(doc, charge);
+        const by = { kind: "Customer", id: String(customer._id), name: customer.name || null };
+        const held = charge ? holdCharge(doc, charge._id, by, { ticket }) : { error: { message: "Extra charge not found" } };
+        const saved = held.error ? held : await saveCharge(doc, charge, loaded);
+        chargeHold = { held: !saved.error, status: charge?.status ?? null };
+        if (saved.error) {
+          console.error(`[createBookingHelpRequest] ${ticket}: could not hold charge ${report.extraChargeId}: ${saved.error.message}`);
+        } else {
+          notifyVendor("payments.extraChargeOnHold", {
+            ...contextFromDeal(doc),
+            chargeTitle: charge.title,
+            amount: charge.total,
+            dedupeKey: `extraCharge.held:${charge._id}`,
+          });
+        }
+      } catch (err) {
+        console.error("[createBookingHelpRequest] charge hold failed:", err.message);
+        chargeHold = { held: false, status: null };
+      }
+    }
+
     // A report is also the booking's own issue record (Booking.issues).
     if (report?.packageRef) {
       try {
         const doc = await Booking.findOne({ customerId: customer._id, bookingId: report.packageRef });
         const category = ["noshow", "late", "behav"].includes(report.issue)
           ? "Booking"
-          : report.issue === "extra"
+          : report.issue === "extra" || report.extraChargeId
             ? "Payment"
             : ["missing", "wrong", "quality"].includes(report.issue)
               ? "Items"
@@ -557,7 +613,8 @@ export const createBookingHelpRequest = async (req, res) => {
         const raised = doc && raiseBookingIssue(doc, { category, description: `${report.label} (${ticket}): ${b.text}` }, "Customer");
         if (raised && !raised.error) await doc.save();
         // The vendor hears about it too; safety reports get their own alert.
-        if (doc) {
+        // (A held charge already told them, above.)
+        if (doc && !report.extraChargeId) {
           notifyVendor(report.issue === "safety" ? "support.safetyReported" : "support.issueReported", {
             ...contextFromDeal(doc),
             issueText: report.label,
@@ -571,7 +628,7 @@ export const createBookingHelpRequest = async (req, res) => {
     // The ticket's one Slack parent post, sent from here (not the panel) so
     // it exists before anything else on the ticket — every later update
     // threads under it. Fire-and-forget: Slack never fails the request.
-    notifyBookingTicket(enquiry, { text: b.text, details: b.details || [] })
+    notifyBookingTicket(enquiry, { text: b.text, details: [...(b.details || []), ...(chargeLine ? [chargeLine] : [])] })
       .then(() => ChatEnquiry.updateOne({ _id: enquiry._id }, { $set: { slackNotifiedAt: new Date() } }))
       .catch((err) => console.error("[createBookingHelpRequest] Slack notify failed:", err.message));
 
@@ -580,6 +637,7 @@ export const createBookingHelpRequest = async (req, res) => {
       success: true,
       enquiryId: enquiry.enquiryId,
       request: serializeHelpRequest(fresh, { late: false, messages: await loadTicketMessages(fresh) }),
+      ...(chargeHold ? { chargeHold } : {}),
     });
   } catch (error) {
     console.error("createBookingHelpRequest error:", error);
@@ -916,21 +974,26 @@ export const listHelpConversations = async (req, res) => {
     const tickets = enquiryIds.length
       ? await ChatEnquiry.find(
           { enquiryId: { $in: enquiryIds }, source: "help_panel" },
-          { enquiryId: 1, ticketStatus: 1, lastMessageAt: 1, lastMessageFrom: 1, customerSeenAt: 1 }
+          { enquiryId: 1, ticketStatus: 1, lastMessageAt: 1, lastMessageFrom: 1, customerSeenAt: 1, assignedEmName: 1 }
         ).lean()
       : [];
     const byId = new Map(tickets.map((t) => [t.enquiryId, t]));
     const conversations = rows.map((r) => {
       const t = r.enquiryId ? byId.get(r.enquiryId) : null;
+      const unread = Boolean(
+        t &&
+          t.lastMessageFrom === "event_manager" &&
+          t.lastMessageAt &&
+          (!t.customerSeenAt || t.lastMessageAt > t.customerSeenAt)
+      );
       return {
         ...conversationSummary(r),
         status: t && t.ticketStatus !== "closed" ? "open" : "resolved",
-        unread: Boolean(
-          t &&
-            t.lastMessageFrom === "event_manager" &&
-            t.lastMessageAt &&
-            (!t.customerSeenAt || t.lastMessageAt > t.customerSeenAt)
-        ),
+        unread,
+        // For the site's "Event Manager replied" popup: which reply it is
+        // (shown once per reply) and who sent it.
+        replyAt: unread ? t.lastMessageAt : null,
+        emName: unread ? t.assignedEmName || null : null,
       };
     });
     return res.json({ success: true, conversations });

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { customerChargeView } from "../services/extraChargeService.js";
 import Vendor from "../models/Vendor.js";
 import Booking, {
   PRE_ACCEPTANCE_STATUSES,
@@ -232,6 +233,9 @@ export const getBookings = async (req, res) => {
  */
 async function buildBookingDetail(stored) {
   const booking = withNegotiationDefaults(stored);
+  // Event-day extra charges, as the customer sees them: no audit trail,
+  // admin notes or actor ids (extraChargeService.customerChargeView).
+  booking.extraCharges = (stored.extraCharges || []).map((c) => customerChargeView(stored, c));
 
   // Same vendorId String/ObjectId mismatch as getBookings above — .populate()
   // here 500s every booking detail page whose vendorId holds a "VEN..."

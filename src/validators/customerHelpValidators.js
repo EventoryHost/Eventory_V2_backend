@@ -123,6 +123,12 @@ export const bookingHelpRequestSchema = z.object({
         .max(5)
         .optional(),
       missing: z.array(z.string().trim().max(200)).max(30).optional(),
+      /**
+       * "Ask about this charge": the event-day extra charge (on packageRef's
+       * booking) the customer questions. It goes on hold with this ticket
+       * and isn't payable until Eventory approves or removes it.
+       */
+      extraChargeId: z.string().regex(/^[0-9a-fA-F]{24}$/, "extraChargeId must be a charge id").optional(),
     })
     .optional(),
 });

@@ -36,6 +36,8 @@ import adminVendorRoutes from "./adminVendorRoutes.js";
 import adminPackageRoutes from "./adminPackageRoutes.js";
 import adminBookingRoutes from "./adminBookingRoutes.js";
 import adminPayoutRoutes from "./adminPayoutRoutes.js";
+import adminPaymentRoutes from "./adminPaymentRoutes.js";
+import { requireAdmin } from "../middlewares/adminAuth.js";
 import adminTemplateRoutes from "./adminTemplateRoutes.js";
 import adminDashboardRoutes from "./adminDashboardRoutes.js";
 import adminHelpRequestRoutes from "./adminHelpRequestRoutes.js";
@@ -130,11 +132,13 @@ router.use("/redirect", redirectRoutes);
 // Public ground-contact view (no auth) — see groundRoutes.js.
 router.use("/ground", groundRoutes);
 
-// Mount Admin Routes
+// Mount Admin Routes — every one behind requireAdmin (ADMIN_AUTH_MODE).
+router.use("/admin", requireAdmin);
 router.use("/admin/vendors", adminVendorRoutes);
 router.use("/admin/packages", adminPackageRoutes);
 router.use("/admin/bookings", adminBookingRoutes);
 router.use("/admin/payouts", adminPayoutRoutes);
+router.use("/admin/payments", adminPaymentRoutes);
 router.use("/admin/templates", adminTemplateRoutes);
 router.use("/admin/dashboard", adminDashboardRoutes);
 router.use("/admin/help-requests", adminHelpRequestRoutes);

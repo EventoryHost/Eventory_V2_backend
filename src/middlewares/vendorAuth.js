@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import Package from "../models/Package.js";
+import Booking from "../models/Booking.js";
 import { buildGroupFilter } from "../utils/packageGroup.js";
 import { resolveVendorRefId } from "../utils/resolveVendor.js";
 
@@ -118,7 +119,28 @@ export const ownerOfGroup = async (req) =>
     await Package.findOne(await buildGroupFilter(req.params.packageGroupId)).select("vendorId").lean()
   );
 
+/** The vendor a booking (":bookingId", "EVT…" or Mongo _id) belongs to. */
+export const ownerOfBooking = async (req) => {
+  const { bookingId } = req.params;
+  const filter = String(bookingId).startsWith("EVT")
+    ? { bookingId: String(bookingId) }
+    : /^[0-9a-fA-F]{24}$/.test(String(bookingId))
+      ? { _id: String(bookingId) }
+      : null;
+  if (!filter) return null;
+  const booking = await Booking.findOne(filter).select("vendorId").lean();
+  if (!booking) return null;
+  return (await resolveVendorRefId(booking.vendorId)) || String(booking.vendorId);
+};
+
+/** The vendor named by `:vendorId` ("VEN…" or Mongo _id), as its public id. */
+export const ownerOfVendorParam = async (req) => {
+  const raw = String(req.params.vendorId ?? "");
+  if (!raw) return null;
+  return (await resolveVendorRefId(raw)) || raw;
+};
+
 /** For routes no vendor should reach at all (e.g. listing every vendor). */
 export const nobody = () => "(no vendor)";
 
-export default { requireVendor, ownerFromParam, ownerFromBody, ownerOfPackage, ownerOfGroup, nobody };
+export default { requireVendor, ownerFromParam, ownerFromBody, ownerOfPackage, ownerOfGroup, ownerOfBooking, ownerOfVendorParam, nobody };

@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Booking from "../models/Booking.js";
 import Payment from "../models/Payment.js";
 import { round2 } from "../utils/money.js";
@@ -23,26 +24,74 @@ import { contextFromDeal, notifyVendor, resolveVendorActions } from "./vendorNot
  * two example milestones, not two separate endpoints.
  */
 export async function applyMilestonePaymentToBooking(payment) {
-  const booking = await Booking.findById(payment.bookingId);
-  if (!booking) {
-    console.error(`[milestonePaymentService] Booking ${payment.bookingId} not found for paid Payment ${payment._id} — cannot apply.`);
+  const { booking, credited } = await creditAndSave(
+    payment.bookingId,
+    payment.milestoneId,
+    payment.amount,
+    payment.paidAt || new Date(),
+    payment._id
+  );
+  if (!booking || !credited) {
+    if (!booking) console.error(`[milestonePaymentService] Booking ${payment.bookingId} not found for paid Payment ${payment._id} — cannot apply.`);
+    await markUncredited(payment, "missing");
     return null;
   }
-
-  const credited = creditMilestone(booking, payment.milestoneId, payment.amount, payment.paidAt || new Date(), payment._id);
-  if (!credited) return null;
   // Guard against a webhook retry landing here a second time for the same
   // milestone (belt-and-suspenders alongside the caller's own
-  // payment.status terminal-state check) — never double-credit.
-  if (credited.alreadyPaid) return booking;
-
-  await booking.save();
+  // payment.status terminal-state check) — never double-credit. This
+  // payment was never applied (bookingCreated is only set below), so the
+  // milestone was paid by another payment: the customer paid twice.
+  if (credited.alreadyPaid) {
+    await markUncredited(payment, "already_paid");
+    return booking;
+  }
 
   payment.bookingCreated = true; // reused as "applied to its booking" for this payment type — see Payment.js comment
   await payment.save();
 
   await afterCredit(booking, credited.milestone, payment.amount, credited.shortBy, payment._id);
   return booking;
+}
+
+/**
+ * Flags a paid single-milestone payment that could not be credited, for the
+ * team's settlement list (GET /api/admin/payments/needs-settlement). Only
+ * while it is still unapplied and unflagged, so a webhook retry or status
+ * poll repeating this changes nothing.
+ */
+async function markUncredited(payment, outcome) {
+  console.error(`[milestonePaymentService] Payment ${payment._id} (₹${payment.amount}) for ${payment.bookingId}/${payment.milestoneId} — ${outcome}. Needs manual settlement.`);
+  await Payment.updateOne(
+    { _id: payment._id, bookingCreated: { $ne: true }, applyOutcome: null },
+    { $set: { applyOutcome: outcome } }
+  );
+}
+
+/**
+ * Loads the booking, credits the milestone and saves — reloading and trying
+ * again when the save loses a race with another edit of the payment plan
+ * (an extra charge approved at that moment adds a milestone, which moves
+ * the document's version). Each attempt starts from the fresh document, so
+ * a milestone paid in between is seen as already paid, never credited
+ * twice. Returns { booking, credited } as creditMilestone does.
+ */
+async function creditAndSave(bookingId, milestoneId, amount, paidAt, paymentId) {
+  for (let attempt = 1; ; attempt++) {
+    const booking = await Booking.findById(bookingId);
+    if (!booking) return { booking: null, credited: null };
+    const credited = creditMilestone(booking, milestoneId, amount, paidAt, paymentId);
+    if (!credited || credited.alreadyPaid) return { booking, credited };
+    try {
+      await booking.save();
+      return { booking, credited };
+    } catch (error) {
+      if (error instanceof mongoose.Error.VersionError && attempt < 4) {
+        console.warn(`[milestonePaymentService] Booking ${bookingId} changed while crediting Payment ${paymentId} — retrying (${attempt}).`);
+        continue;
+      }
+      throw error;
+    }
+  }
 }
 
 /**
@@ -79,6 +128,11 @@ function creditMilestone(booking, milestoneId, amount, paidAt, paymentId) {
   } else {
     milestone.status = "Received";
     milestone.receivedDate = paidAt;
+    // An extra charge's milestone: the charge's own trail says it's paid.
+    const charge = milestone.extraChargeId ? booking.extraCharges?.id(milestone.extraChargeId) : null;
+    if (charge) {
+      charge.history.push({ at: paidAt, action: "paid", by: { kind: "Customer", id: booking.customerId ?? null }, note: `Payment ${paymentId}` });
+    }
   }
 
   booking.totalReceived = round2((booking.totalReceived || 0) + amount);
@@ -138,14 +192,12 @@ export async function applyCombinedPaymentToBookings(payment) {
 
     let outcome = "credited";
     try {
-      const booking = await Booking.findById(item.bookingId);
-      const credited = booking ? creditMilestone(booking, item.milestoneId, item.amount, paidAt, payment._id) : null;
+      const { booking, credited } = await creditAndSave(item.bookingId, item.milestoneId, item.amount, paidAt, payment._id);
       if (!credited) {
         outcome = "missing";
       } else if (credited.alreadyPaid) {
         outcome = "already_paid";
       } else {
-        await booking.save();
         await afterCredit(
           booking,
           credited.milestone,

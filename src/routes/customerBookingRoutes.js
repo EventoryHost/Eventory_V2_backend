@@ -19,6 +19,8 @@ import {
   addDayRequestSchema,
 } from "../validators/customerBookingValidators.js";
 import { getBookingReview, submitBookingReview } from "../controllers/customerReviewController.js";
+import { approveChargeAsCustomer } from "../controllers/extraChargeController.js";
+import { approveExtraChargeSchema } from "../validators/extraChargeValidators.js";
 import { submitReviewSchema } from "../validators/customerReviewValidators.js";
 
 const router = express.Router();
@@ -300,6 +302,47 @@ router.post("/:bookingId/day-requests", protectCustomer, validateRequest(addDayR
  *       404: { description: Not found (or not owned by this customer) }
  */
 router.get("/:bookingId/invoice", protectCustomer, getInvoicePdf);
+
+/**
+ * @swagger
+ * /api/customer/bookings/{bookingId}/extra-charges/{chargeId}/approve:
+ *   post:
+ *     summary: Approve an event-day extra charge ("This looks right")
+ *     description: >
+ *       The customer's own booking only. `expectedTotal` is the total they
+ *       were shown; if the charge's total no longer matches (the booking's
+ *       GST changed), nothing is approved and the answer is 409
+ *       AMOUNT_CHANGED with the current charge. Approving adds the charge's
+ *       total to the booking and a payment for exactly that amount.
+ *       "Something's not right" doesn't use this — it goes through the
+ *       booking-help ticket (POST /api/customer/chat/booking-help with
+ *       report.extraChargeId), which puts the charge on hold.
+ *     tags: [Customer Bookings]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: path, name: bookingId, required: true, schema: { type: string } }
+ *       - { in: path, name: chargeId, required: true, schema: { type: string } }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [expectedTotal]
+ *             properties:
+ *               expectedTotal: { type: number, example: 2832 }
+ *     responses:
+ *       200: { description: Approved; `charge` is the customer view of it }
+ *       400: { description: Validation failed, or the booking isn't Confirmed }
+ *       404: { description: Booking or charge not found }
+ *       409: { description: "AMOUNT_CHANGED (with `charge` and `total`), CHARGE_NOT_OPEN (already decided/on hold), or CHARGE_CHANGED (changed meanwhile)" }
+ */
+router.post(
+  "/:bookingId/extra-charges/:chargeId/approve",
+  protectCustomer,
+  validateRequest(approveExtraChargeSchema),
+  approveChargeAsCustomer
+);
 
 /**
  * @swagger

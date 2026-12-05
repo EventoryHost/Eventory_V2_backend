@@ -320,6 +320,38 @@ export const VENDOR_NOTIFICATION_TYPES = {
     title: () => "Booking fully paid",
     body: (ctx) => `${who(ctx)} has paid the full amount for ${pkg(ctx)}.`,
   },
+  // Event-day extra charges (Booking.extraCharges). The customer's answer,
+  // or Eventory's, on a charge the vendor raised.
+  "payments.extraChargeApproved": {
+    category: "payments",
+    target: booking,
+    push: {
+      title: () => "Extra charge approved",
+      body: (ctx) => `${ctx.chargeTitle || "Your extra charge"}${inr(ctx.amount) ? `, ${inr(ctx.amount)}` : ""}. It's added to ${pkg(ctx)}.`,
+    },
+    title: (ctx) => (ctx.inPerson ? `Eventory approved "${ctx.chargeTitle || "your extra charge"}"` : `${who(ctx)} approved "${ctx.chargeTitle || "your extra charge"}"`),
+    body: (ctx) =>
+      sentence(
+        inr(ctx.amount) ? `${inr(ctx.amount)} is added to the booking.` : "It's added to the booking.",
+        "It's collected with the customer's next payment."
+      ),
+  },
+  "payments.extraChargeOnHold": {
+    category: "payments",
+    target: booking,
+    push: {
+      title: () => "Extra charge on hold",
+      body: (ctx) => `${who(ctx)} asked about ${ctx.chargeTitle ? `"${ctx.chargeTitle}"` : "an extra charge"}. Eventory will check with you.`,
+    },
+    title: (ctx) => `${who(ctx)} asked about "${ctx.chargeTitle || "an extra charge"}"`,
+    body: () => "It's on hold while Eventory checks with you, and isn't collected until it's sorted.",
+  },
+  "payments.extraChargeRemoved": {
+    category: "payments",
+    target: booking,
+    title: (ctx) => `Eventory removed "${ctx.chargeTitle || "an extra charge"}"`,
+    body: (ctx) => sentence(inr(ctx.amount) ? `${inr(ctx.amount)} won't be collected.` : "It won't be collected.", ctx.note || null),
+  },
   "payments.scheduleChanged": {
     category: "payments",
     target: booking,

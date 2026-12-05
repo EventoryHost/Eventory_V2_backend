@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Booking, {
+  EXTRA_CHARGE_OPEN_STATUSES,
   PRE_ACCEPTANCE_STATUSES,
   TERMINAL_STATUSES,
   isFullyPaid,
@@ -16,6 +17,7 @@ import {
   mergeAdditionalChargesIntoFinal,
 } from "../utils/additionalCharges.js";
 import { round2 } from "../utils/money.js";
+import { approvedChargesAmount } from "../services/extraChargeService.js";
 import { resolveVendorRefId } from "../utils/resolveVendor.js";
 import { generateGroundCode } from "../utils/groundLink.js";
 import {
@@ -676,6 +678,12 @@ export const respondToRequests = async (req, res) => {
     }
     if (pricing.taxLabel !== undefined) booking.pricing.taxLabel = pricing.taxLabel?.trim() || "GST";
     booking.pricing.updatedAt = now;
+    // additionalCharges includes the approved event-day extra charges — see
+    // adminBookingController.updateBooking.
+    const approvedExtras = approvedChargesAmount(booking);
+    if ((booking.pricing.additionalCharges || 0) < approvedExtras - 0.005) {
+      return fail(res, 400, `pricing.additionalCharges can't go below ${approvedExtras}, the approved extra charges it includes.`);
+    }
 
     // Every request now has an answer from Eventory — anything left Pending
     // is one the admin didn't touch.
@@ -827,6 +835,18 @@ export const reassignBooking = async (req, res) => {
     if (["Completed"].includes(old.status)) {
       return fail(res, 400, "A completed booking cannot be reassigned.");
     }
+    // Event-day extra charges are the old vendor's and don't move with the
+    // booking: settle them (approve and collect, or remove) first.
+    const unsettled = (old.extraCharges || []).filter(
+      (c) =>
+        EXTRA_CHARGE_OPEN_STATUSES.includes(c.status) ||
+        (c.status === "Approved" && old.paymentMilestones.some((m) => String(m._id) === String(c.milestoneId) && m.status !== "Received"))
+    );
+    if (unsettled.length) {
+      return fail(res, 409, `${unsettled.length} extra charge(s) on this booking are unsettled. Remove or collect them before reassigning.`, {
+        code: "CHARGES_OPEN",
+      });
+    }
     const { newVendorId, newPackageId, reason, keepDecisions, allowConflict } = req.body;
 
     const receivedMilestones = old.paymentMilestones.filter((m) => m.status === "Received");
@@ -969,6 +989,12 @@ export const completeBooking = async (req, res) => {
       const pending = pendingRequestCount(booking);
       if (pending > 0) {
         return fail(res, 409, `${pending} request(s) still pending.`, { code: "REQUESTS_PENDING" });
+      }
+      const openCharges = (booking.extraCharges || []).filter((c) => EXTRA_CHARGE_OPEN_STATUSES.includes(c.status));
+      if (openCharges.length) {
+        return fail(res, 409, `${openCharges.length} extra charge(s) still pending or on hold. Approve or remove them first.`, {
+          code: "CHARGES_OPEN",
+        });
       }
       if (!isFullyPaid(booking)) {
         return fail(res, 409, "Not every payment milestone is received.", {
