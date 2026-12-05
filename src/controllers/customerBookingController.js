@@ -7,6 +7,7 @@ import Booking, {
   eventDayStarted,
   eventGroupFilter,
   isEventDay,
+  isFullyPaid,
   slotOccupyingFilter,
 } from "../models/Booking.js";
 import Package from "../models/Package.js";
@@ -15,7 +16,7 @@ import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
 import { parseSlotRange } from "../utils/packageAvailability.js";
 import { utcDayRange } from "../utils/dateRange.js";
 import { syncPackageBooked } from "./bookingController.js";
-import { getOrCreateInvoiceForBooking, renderInvoicePdf } from "../services/invoiceService.js";
+import { getOrCreateFinalInvoice, getOrCreateInvoiceForBooking, renderFinalInvoicePdf, renderInvoicePdf } from "../services/invoiceService.js";
 import { withPricingBreakdown } from "../utils/pricingBreakdown.js";
 import { round2 } from "../utils/money.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
@@ -610,8 +611,20 @@ export const getInvoicePdf = async (req, res) => {
     }
 
     // pocName, not businessName — the customer-facing invoice must show the
-    // vendor's real name, never their business name (2026-09-14).
-    const vendor = await Vendor.findById(booking.vendorId).select("pocName city").lean();
+    // vendor's real name, never their business name (2026-09-14). vendorId
+    // holds a "VEN…" id or an _id; findById alone threw on the former.
+    const vendor = await resolveVendorForPackage(booking.vendorId, "pocName city");
+
+    // Fully paid: the FINAL invoice (package, extra charges, service fee,
+    // every payment). Before that, the provisional one, as before.
+    if (isFullyPaid(booking)) {
+      const final = await getOrCreateFinalInvoice(booking, vendor);
+      const pdf = await renderFinalInvoicePdf(final);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="invoice-${final.invoiceNumber}.pdf"`);
+      return res.status(200).send(pdf);
+    }
+
     const invoice = await getOrCreateInvoiceForBooking(booking, vendor);
     const pdfBuffer = await renderInvoicePdf(invoice, booking);
 

@@ -280,6 +280,44 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
       });
     }),
 
+    // 10d. The event's final bill opened (utils/finalBill.js): ONE message
+    // for the whole event — package balances and approved extra charges
+    // across its bookings — on the approved payment-reminder template.
+    // `group` = { key, bookings, amount, dueDate }.
+    finalBillReady: safe("finalBillReady", async (group) => {
+      if (off()) return skippedOff;
+      const first = group.bookings[0];
+      return notify("paymentReminder", {
+        ...bookingRecipient(first),
+        dedupeKey: `finalBill:${group.key}`,
+        refs: { bookingId: first.bookingId },
+        vars: {
+          amount: formatAmount(group.amount),
+          milestoneTitle: "Final bill",
+          bookingId: group.bookings.map((b) => b.bookingId).join(", "),
+          dueDate: formatDate(group.dueDate),
+        },
+      });
+    }),
+
+    // 10e. The final bill is still unpaid the day after the event. Once.
+    finalBillOverdue: safe("finalBillOverdue", async (group, expiresAt) => {
+      if (off()) return skippedOff;
+      const first = group.bookings[0];
+      return notify("paymentOverdue", {
+        ...bookingRecipient(first),
+        dedupeKey: `finalBillOverdue:${group.key}`,
+        refs: { bookingId: first.bookingId },
+        expiresAt,
+        vars: {
+          amount: formatAmount(group.amount),
+          milestoneTitle: "Final bill",
+          bookingId: group.bookings.map((b) => b.bookingId).join(", "),
+          dueDate: formatDate(group.dueDate),
+        },
+      });
+    }),
+
     // 10c. The vendor set or changed the payment plan. Nothing to say when
     // every instalment is already paid.
     paymentScheduleUpdated: safe("paymentScheduleUpdated", async (booking) => {
