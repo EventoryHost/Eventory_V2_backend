@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Booking, {
   PRE_ACCEPTANCE_STATUSES,
   TERMINAL_STATUSES,
@@ -97,6 +98,7 @@ export const detectConflict = async (vendorId, eventDate, excludeBookingId = nul
  * Sync package availability to "Booked" for the event date.
  */
 export const syncPackageBooked = async (packageId, eventDate) => {
+  if (!mongoose.isValidObjectId(packageId)) return;
   const pkg = await Package.findById(packageId);
   if (!pkg) return;
 

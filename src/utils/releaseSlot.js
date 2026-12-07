@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Package from "../models/Package.js";
 import Booking, { slotOccupyingFilter } from "../models/Booking.js";
 import { utcDayRange } from "./dateRange.js";
@@ -28,7 +29,7 @@ import { utcDayRange } from "./dateRange.js";
  * with the customer path makes the race real.
  */
 export async function releaseSlotIfUnused(packageId, eventDate, { excludeBookingId } = {}) {
-  if (!packageId || !eventDate) return;
+  if (!packageId || !eventDate || !mongoose.isValidObjectId(packageId)) return;
 
   const { start, end } = utcDayRange(eventDate);
 
