@@ -73,6 +73,10 @@ const TransactionSchema = new mongoose.Schema(
     // final milestone also carries the Eventory Service Fee, which is not.
     vendorGrossAmount: { type: Number, default: null },
     pricingRuleVersion: { type: String, default: null },
+    // Set when the payment was towards an event-day extra charge
+    // (Booking.extraCharges). Those are split on their own terms and are
+    // kept out of the package's running totals — see vendorPayoutService.js.
+    extraChargeId: { type: mongoose.Schema.Types.ObjectId, default: null },
     // Cashfree Payouts transfer reference — set by the business admin
     // portal once it actually fires a transfer; null while a record is
     // still "PaymentDue".

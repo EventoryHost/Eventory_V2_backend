@@ -152,7 +152,12 @@ async function afterCredit(booking, milestone, amount, shortBy, paymentId, dedup
   // Records what the vendor is now owed for this milestone — does not move
   // any real money. The business admin portal approves/fires the actual
   // payout against this same Transaction data — PM decision 2026-10-10.
-  await recordVendorMilestoneDue({ booking, milestoneTitle: milestone.title, grossAmount: amount });
+  await recordVendorMilestoneDue({
+    booking,
+    milestoneTitle: milestone.title,
+    grossAmount: amount,
+    extraChargeId: milestone.extraChargeId ?? null,
+  });
   // dedupeId is the payment for a single-milestone payment; a Combined one
   // credits several vendors under one payment, so each item needs its own.
   notifyMilestonePaid(booking, milestone, { _id: dedupeId, amount }, shortBy);

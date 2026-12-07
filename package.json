@@ -15,7 +15,8 @@
     "test:event-groups": "node --test --test-timeout=240000 test/event-group-payments.test.mjs",
     "test:extra-charges": "node --test --test-timeout=240000 test/extra-charges.test.mjs",
     "test:route-auth": "node --test --test-timeout=240000 test/route-auth.test.mjs",
-    "test:final-bill": "node --test --test-timeout=240000 test/final-bill.test.mjs test/whatsapp/final-bill.test.mjs"
+    "test:final-bill": "node --test --test-timeout=240000 test/final-bill.test.mjs test/whatsapp/final-bill.test.mjs",
+    "test:payouts": "node --test --test-timeout=240000 test/extra-charge-payout.test.mjs"
   },
   "keywords": [],
   "author": "",

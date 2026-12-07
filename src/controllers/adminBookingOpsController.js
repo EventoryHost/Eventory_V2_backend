@@ -397,6 +397,7 @@ const afterAdminBookingCreated = async (booking, { notificationType } = {}) => {
         booking,
         milestoneTitle: milestone.title,
         grossAmount: milestone.amount,
+        extraChargeId: milestone.extraChargeId ?? null,
       });
     } catch (error) {
       warnings.push(`payout record for "${milestone.title}" not created (${error.message})`);

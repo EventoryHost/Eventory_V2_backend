@@ -36,8 +36,10 @@ export function computeVendorCommission(serviceCost) {
 async function engineCommissionForMilestone(booking, s, grossAmount) {
   const invoiceValue = round2((s.vendorServiceValue || 0) + (s.vendorGst || 0));
 
+  // Extra-charge payments are split on their own (engineCommissionForExtraCharge)
+  // and never count against the package's invoice value.
   const [prior] = await Transaction.aggregate([
-    { $match: { bookingId: booking.bookingId } },
+    { $match: { bookingId: booking.bookingId, extraChargeId: null } },
     {
       $group: {
         _id: null,
@@ -69,6 +71,65 @@ async function engineCommissionForMilestone(booking, s, grossAmount) {
 }
 
 /**
+ * Commercial Engine split of a payment towards an event-day extra charge.
+ *
+ * A charge is new vendor revenue on top of the package, so it is NOT capped
+ * by the package's invoice value (that cap would record ₹0 owed once the
+ * package was paid). It carries the booking's own terms, frozen in the
+ * snapshot: the effective commission rate actually charged (0 in trial),
+ * GST on commission at the same ratio, and TCS at the same rate on the
+ * pre-GST value. A part payment takes its proportional share, capped by
+ * what earlier payments towards the same charge already recorded.
+ */
+async function engineCommissionForExtraCharge(booking, s, grossAmount, charge) {
+  const total = round2(charge.total || 0);
+  const preGst = charge.taxIncluded
+    ? round2((charge.amount || 0) / (1 + (charge.taxRatePct || 0) / 100))
+    : round2(charge.amount || 0);
+
+  const serviceValue = s.vendorServiceValue || 0;
+  const bookingCommission = s.vendor_commission_at_booking || 0;
+  const commissionRate = serviceValue > 0 ? bookingCommission / serviceValue : 0;
+  const gstOnCommissionRate = bookingCommission > 0 ? (s.gstOnCommission || 0) / bookingCommission : GST_ON_COMMISSION_PERCENT / 100;
+  const tcsRate = serviceValue > 0 ? (s.tcs || 0) / serviceValue : 0;
+
+  const chargeCommission = round2(preGst * commissionRate);
+  const chargeGstOnCommission = round2(chargeCommission * gstOnCommissionRate);
+  const chargeTcs = round2(preGst * tcsRate);
+
+  const [prior] = await Transaction.aggregate([
+    { $match: { bookingId: booking.bookingId, extraChargeId: charge._id } },
+    {
+      $group: {
+        _id: null,
+        vendorGross: { $sum: { $ifNull: ["$vendorGrossAmount", "$grossAmount"] } },
+        commission: { $sum: { $ifNull: ["$commission", 0] } },
+        gstOnCommission: { $sum: { $ifNull: ["$gstOnCommission", 0] } },
+        tcs: { $sum: { $ifNull: ["$tcs", 0] } },
+      },
+    },
+  ]);
+
+  const vendorGross = round2(Math.max(0, Math.min(grossAmount, total - (prior?.vendorGross || 0))));
+  const share = total > 0 ? vendorGross / total : 0;
+  const capped = (all, already) => round2(Math.max(0, Math.min(all * share, all - already)));
+
+  const commission = capped(chargeCommission, prior?.commission || 0);
+  const gstOnCommission = capped(chargeGstOnCommission, prior?.gstOnCommission || 0);
+  const tcs = capped(chargeTcs, prior?.tcs || 0);
+
+  return {
+    commissionRatePercent: round2(commissionRate * 100),
+    commission,
+    gstOnCommission,
+    tcs,
+    vendorGross,
+    vendorReceivable: round2(Math.max(0, vendorGross - commission - gstOnCommission - tcs)),
+    pricingRuleVersion: s.pricing_rule_version ?? null,
+  };
+}
+
+/**
  * Records that a vendor is now OWED money for a milestone the customer just
  * paid — called from milestonePaymentService.js and
  * bookingCreationService.js the instant a milestone clears. Does NOT move
@@ -81,13 +142,19 @@ async function engineCommissionForMilestone(booking, s, grossAmount) {
  * as a SUGGESTED figure for whoever approves the payout to see and
  * override — not an amount enforced or sent anywhere by this app.
  */
-export async function recordVendorMilestoneDue({ booking, milestoneTitle, grossAmount }) {
+export async function recordVendorMilestoneDue({ booking, milestoneTitle, grossAmount, extraChargeId = null }) {
   if (!grossAmount || grossAmount <= 0) return null;
 
+  const charge = extraChargeId ? booking.extraCharges?.find((c) => String(c._id) === String(extraChargeId)) : null;
+  if (extraChargeId && !charge) {
+    console.warn(`[vendorPayoutService] Extra charge ${extraChargeId} not on Booking ${booking.bookingId}; splitting its payment as a package payment.`);
+  }
+
   const snapshot = await bookingCommercialSnapshot(booking);
-  const split = snapshot
-    ? await engineCommissionForMilestone(booking, snapshot, grossAmount)
-    : computeVendorCommission(grossAmount);
+  let split;
+  if (snapshot && charge) split = await engineCommissionForExtraCharge(booking, snapshot, grossAmount, charge);
+  else if (snapshot) split = await engineCommissionForMilestone(booking, snapshot, grossAmount);
+  else split = computeVendorCommission(grossAmount);
 
   return Transaction.create({
     vendorId: booking.vendorId,
@@ -95,6 +162,7 @@ export async function recordVendorMilestoneDue({ booking, milestoneTitle, grossA
     customerName: booking.customer?.name || null,
     eventDate: booking.eventDate || null,
     milestoneTitle,
+    extraChargeId: charge?._id ?? null,
     grossAmount: round2(grossAmount),
     vendorGrossAmount: split.vendorGross ?? round2(grossAmount),
     commission: split.commission,
