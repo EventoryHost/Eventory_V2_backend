@@ -255,7 +255,7 @@ export const createBooking = async (req, res) => {
     const conflictDetected = await detectConflict(vendorId, req.body.eventDate);
 
     const booking = new Booking({
-      bookingId: generateISTId("EVT"),
+      bookingId: generateISTId("EVTY"),
       vendorId,
       packageId: pkg._id,
       packageGroupId: packageGroupIdOf(pkg),

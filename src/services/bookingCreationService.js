@@ -24,7 +24,7 @@ import { sendMetaPurchaseEvent } from "./metaCapiService.js";
  * controller's confirm-free endpoint for the "(or no-upfront flow)" case
  * this step's own title calls out.
  *
- * "generateId.js" prefix note: bookingId uses generateISTId("EVT") —
+ * "generateId.js" prefix note: bookingId uses generateISTId("EVTY") —
  * REUSING the vendor-side bookingController.js's own convention
  * (src/utils/idGenerator.js) rather than inventing a new prefix, since
  * Booking.bookingId is a shared field vendor code also reads/matches on
@@ -159,7 +159,7 @@ export async function createBookingsFromCheckoutSession(session, payment, option
     const milestones = mapMilestonesToBookingSchema(quoteLine.milestones || [], tokenAmountForLine, payment.paidAt || new Date(), assumeFullyPaid);
 
     const booking = new Booking({
-      bookingId: generateISTId("EVT"),
+      bookingId: generateISTId("EVTY"),
       vendorId: line.vendorId,
       packageId: line.packageId,
       // Frozen on the checkout line when it was built (customerCheckoutController

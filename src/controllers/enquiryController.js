@@ -645,7 +645,7 @@ export const convertEnquiryToBooking = async (req, res) => {
 
     const booking = new Booking({
       _id: bookingObjectId,
-      bookingId: generateISTId("EVT"),
+      bookingId: generateISTId("EVTY"),
       vendorId: enquiry.vendorId,
       packageId: pkg._id,
       packageGroupId: packageGroupIdOf(pkg),

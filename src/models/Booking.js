@@ -398,7 +398,7 @@ const BookingSchema = new mongoose.Schema(
       type: String,
       unique: true,
       required: true,
-      default: () => generateISTId("EVT"),
+      default: () => generateISTId("EVTY"),
       index: true,
     },
     vendorId: {

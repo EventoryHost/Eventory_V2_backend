@@ -303,7 +303,7 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
   if (carry.pricing) Object.assign(pricing, carry.pricing);
 
   const booking = new Booking({
-    bookingId: generateISTId("EVT"),
+    bookingId: generateISTId("EVTY"),
     vendorId: vendorRef,
     packageId: String(pkg._id),
     packageGroupId: packageGroupIdOf(pkg),
