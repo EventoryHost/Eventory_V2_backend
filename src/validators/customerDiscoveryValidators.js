@@ -45,6 +45,12 @@ export const popularPackagesQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(30).default(6),
 });
 
+// Landing carousel grouped by the most-booked event types.
+export const topEventTypePackagesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(30).default(12),
+  perType: z.coerce.number().int().min(1).max(6).default(2),
+});
+
 // PDP "Event timing" picker — the date is required (slots are per date).
 export const packageSlotsQuerySchema = z.object({
   date: z.coerce.date(),
@@ -74,6 +80,9 @@ export const browseVendorsQuerySchema = z.object({
 export const packageDetailQuerySchema = z.object({
   date: z.coerce.date().optional(),
   guests: z.coerce.number().int().min(1).optional(),
+  // Rupee total of the add-ons picked so far, so the service-fee preview is
+  // priced on the same line total the cart will use.
+  extras: z.coerce.number().min(0).max(10_000_000).optional(),
   // "HH:MM" 24h, matched against the package's declared timeSlots — not
   // validated further than shape since it's just compared as a string.
   time: z

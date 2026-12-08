@@ -324,7 +324,7 @@ const BookingSchema = new mongoose.Schema(
       type: String,
       unique: true,
       required: true,
-      default: () => generateISTId("EVT"),
+      default: () => generateISTId("EVTY"),
       index: true,
     },
     vendorId: {
@@ -333,10 +333,20 @@ const BookingSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    // The booked VARIANT's own document _id (each variant is its own Package
+    // document). Kept as the field name every client already reads.
     packageId: {
       type: String,
       ref: "Package",
       required: true,
+    },
+    // The logical package (Package.packageGroupId) the booked variant belongs
+    // to, frozen at booking time — so history can still be grouped by package
+    // after the variant is renamed, deactivated or deleted. Null on bookings
+    // made before 2026-11; migrate_package_groups.mjs backfills them.
+    packageGroupId: {
+      type: String,
+      default: null,
     },
 
     // Reference to the logged-in customer account this booking belongs to.
@@ -587,9 +597,9 @@ const BookingSchema = new mongoose.Schema(
     // Customer convenience fee (platform fee, NOT a vendor charge) frozen
     // from the checkout quote at booking-creation time — added 2026-09-10.
     // A real amount the customer paid, so it's stored, not recomputed on
-    // read (the vendor's own attributes / the fee tables could change
-    // later). null when the quote couldn't produce one. See
-    // src/services/convenienceFeeService.js for the calculation.
+    // read (the vendor's own attributes / the commercial rules could change
+    // later). null when the quote couldn't produce one. Calculated by the
+    // Commercial Engine (src/services/commercial/).
     convenienceFee: { type: Number, default: null },
     convenienceFeeBreakdown: { type: mongoose.Schema.Types.Mixed, default: null },
 
@@ -684,6 +694,8 @@ BookingSchema.pre("save", function stampLifecycle() {
 
 // Compound indexes
 BookingSchema.index({ vendorId: 1, status: 1 });
+// Per-variant booking counts (PDP "Most booked", popular packages).
+BookingSchema.index({ packageId: 1, status: 1 });
 BookingSchema.index({ vendorId: 1, eventDate: 1 });
 // Supports the customer-facing "my bookings" dashboard (active/past/cancelled
 // tabs, sorted/filtered by status or event date) once that endpoint exists.

@@ -19,6 +19,7 @@ import { round2 } from "../utils/money.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
 import { cancellationTerms } from "../utils/cancellationTerms.js";
 import { notifyBookingCancelled } from "../services/chatSlackNotifier.js";
+import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import {
   contextFromDeal,
   notifyVendor,
@@ -70,7 +71,7 @@ const STATUS_BY_TAB = {
 // nothing vendor-private is exposed by carrying them here.
 const BOOKING_LIST_FIELDS =
   "bookingId vendorId packageId eventType eventDate location packageSnapshot paymentType status " +
-  "totalAmount totalReceived createdAt changeRequests customizeRequests confirmedAt proposalResponse " +
+  "totalAmount convenienceFee totalReceived createdAt changeRequests customizeRequests confirmedAt proposalResponse " +
   "proposalVersion cancelledBy";
 
 /**
@@ -205,7 +206,9 @@ export const getBookings = async (req, res) => {
       // place of the raw id, or null when no vendor can be found (a
       // missing vendor must not 500 the list).
       vendorId: vendorsById.get(String(b.vendorId)) || null,
-      amountDue: Math.max(0, (b.totalAmount || 0) - (b.totalReceived || 0)),
+      // Same basis as the booking detail: the total includes the service fee.
+      grandTotal: round2((b.totalAmount || 0) + (b.convenienceFee || 0)),
+      amountDue: Math.max(0, round2((b.totalAmount || 0) + (b.convenienceFee || 0) - (b.totalReceived || 0))),
     }));
 
     return res.status(200).json({
@@ -269,7 +272,7 @@ export const getBookingDetail = async (req, res) => {
       ...(pricingBreakdown.tax.amount ? [{ label: pricingBreakdown.tax.label, amount: pricingBreakdown.tax.amount, type: "Tax" }] : []),
     ];
     // Convenience fee (platform fee) — a real amount frozen onto the
-    // Booking at creation (see convenienceFeeService.js). It is NOT folded
+    // Booking at creation (from the checkout quote). It is NOT folded
     // into booking.totalAmount (which is the per-line package+addons+GST
     // figure, matching paymentMilestones); it's a separate line, so
     // grandTotal below is the true "what the customer owes in full". null
@@ -443,6 +446,7 @@ export const cancelBooking = async (req, res) => {
     resolveVendorActions(booking.vendorId, booking.bookingId).then(() =>
       notifyVendor("booking.cancelledByCustomer", contextFromDeal(booking))
     );
+    customerWhatsApp.bookingCancelled(booking);
     console.info(
       `[cancelBooking] Booking ${booking.bookingId} (vendor ${booking.vendorId}) cancelled by customer ${req.customer._id}. ` +
         `Refund estimate: ${refundEstimate.amount}.`
@@ -679,6 +683,10 @@ export const acceptProposal = async (req, res) => {
     ]).then(() =>
       notifyVendor("booking.proposalAccepted", { ...contextFromDeal(booking), reconfirmed: reconfirming })
     );
+    // A confirmed booking's revised terms are now agreed by both sides;
+    // otherwise the approval is with the vendor to confirm.
+    if (reconfirming) customerWhatsApp.bookingModificationConfirmed(booking);
+    else customerWhatsApp.proposalApproved(booking);
 
     return res.status(200).json({
       status: "SUCCESS",
@@ -742,6 +750,7 @@ export const addCustomizeRequests = async (req, res) => {
       ...contextFromDeal(booking),
       requestCount: req.body.requests.length,
     });
+    customerWhatsApp.customisationReceived(booking, booking.customizeRequests.slice(-req.body.requests.length));
 
     return res.status(201).json({
       status: "SUCCESS",

@@ -7,9 +7,7 @@ import Booking, {
 import Package from "../models/Package.js";
 import Customer from "../models/Customer.js";
 import { generateISTId } from "../utils/idGenerator.js";
-import { snapshotDeliverables } from "../utils/packageDeliverables.js";
-import { packageCoverImage } from "../utils/packageCoverImage.js";
-import { getEffectivePackagePrice } from "../utils/packagePrice.js";
+import { buildPackageSnapshot, packageGroupIdOf } from "../utils/packageSnapshot.js";
 import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
 import { normalizePhone } from "../utils/phone.js";
 import { applyPricingBreakdown } from "../utils/pricingBreakdown.js";
@@ -37,6 +35,7 @@ import {
   syncPackageCalendar,
 } from "./adminBookingController.js";
 import { recordVendorMilestoneDue } from "../services/vendorPayoutService.js";
+import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import {
   contextFromDeal,
   notifyVendor,
@@ -304,9 +303,10 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
   if (carry.pricing) Object.assign(pricing, carry.pricing);
 
   const booking = new Booking({
-    bookingId: generateISTId("EVT"),
+    bookingId: generateISTId("EVTY"),
     vendorId: vendorRef,
     packageId: String(pkg._id),
+    packageGroupId: packageGroupIdOf(pkg),
     customerId: customer?.id ?? null,
     customer: {
       name: input.customer.name.trim(),
@@ -322,16 +322,7 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
     endTime: input.endTime,
     eventTiming: input.eventTiming || undefined,
     alternateCoordinator: input.alternateCoordinator || undefined,
-    packageSnapshot: {
-      name: pkg.step1_eventAndCrew?.packageName || "Untitled Package",
-      price: getEffectivePackagePrice(pkg),
-      image: packageCoverImage(pkg),
-      vendorType: pkg.vendorType || null,
-      variantType: pkg.variantType || "Premium",
-      gstRatePercent: pkg.step3_policiesAndCharges?.gstRatePercent ?? null,
-      gstInclusive: pkg.step3_policiesAndCharges?.gstInclusive ?? false,
-      deliverables: snapshotDeliverables(pkg),
-    },
+    packageSnapshot: buildPackageSnapshot(pkg),
     paymentType: input.paymentType,
     status,
     respondByAt: new Date(now.getTime() + RESPONSE_WINDOW_MS),
@@ -495,6 +486,7 @@ export const acknowledgeBooking = async (req, res) => {
     resolveVendorActions(booking.vendorId, booking.bookingId, BOOKING_RESPONSE_TYPES);
     const failures = await syncPackageCalendar(before, booking);
     notifyVendor("booking.confirmedByEventory", contextFromDeal(booking));
+    customerWhatsApp.bookingStatusChanged(booking);
     return respond(res, booking, warningOf(failures));
   } catch (error) {
     return serverError(res, "acknowledge booking", error);
