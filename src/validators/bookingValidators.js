@@ -469,6 +469,10 @@ export const validateCreateEnquiry = (body) => {
     errors.push(...validateChangeRequests(body).errors);
   }
 
+  if (body.customizeRequests !== undefined) {
+    checkNewCustomizeRequests(body.customizeRequests, errors);
+  }
+
   if (body.priceEnquiry !== undefined) {
     const { answers } = body.priceEnquiry ?? {};
     if (answers !== undefined) {
@@ -490,29 +494,152 @@ export const validateCreateEnquiry = (body) => {
 };
 
 /**
- * Validate the vendor's edits to an enquiry — the accept/reject decisions and
- * the pricing they were agreed at.
+ * Validate the vendor's edits to an enquiry — the decisions on the customer's
+ * requests, the pricing, payment plan and custom add-ons they were agreed at,
+ * and whether this save sends the proposal.
  */
 export const validateEnquiryUpdate = (body) => {
   const errors = [];
-  const { changeRequests, pricing, notes } = body;
+  const {
+    changeRequests,
+    customizeRequests,
+    pricing,
+    paymentMilestones,
+    customAddOns,
+    notes,
+    send,
+  } = body;
 
   if (
     changeRequests === undefined &&
+    customizeRequests === undefined &&
     pricing === undefined &&
-    notes === undefined
+    paymentMilestones === undefined &&
+    customAddOns === undefined &&
+    notes === undefined &&
+    send === undefined
   ) {
     return {
       valid: false,
-      errors: ["nothing to update — send changeRequests, pricing or notes"],
+      errors: [
+        "nothing to update — send changeRequests, customizeRequests, pricing, paymentMilestones, customAddOns, notes or send",
+      ],
     };
   }
 
+  if (send !== undefined && typeof send !== "boolean") {
+    errors.push("send must be a boolean");
+  }
   if (changeRequests !== undefined) {
     checkChangeRequestDecisions(changeRequests, errors);
   }
+  if (customizeRequests !== undefined) {
+    checkCustomizeRequestDecisions(customizeRequests, errors);
+  }
   if (pricing !== undefined) checkPricing(pricing, errors);
+  if (paymentMilestones !== undefined) {
+    checkPaymentMilestones(paymentMilestones, errors);
+  }
+  if (customAddOns !== undefined) checkCustomAddOns(customAddOns, errors);
 
+  return { valid: errors.length === 0, errors };
+};
+
+const CUSTOMIZE_REQUEST_TYPES = ["change", "add", "remove"];
+const MAX_CUSTOMER_REQUESTS = 50;
+
+const checkNewCustomizeRequests = (requests, errors) => {
+  if (!Array.isArray(requests)) {
+    errors.push("customizeRequests must be an array");
+    return;
+  }
+  if (requests.length > MAX_CUSTOMER_REQUESTS) {
+    errors.push(`customizeRequests can hold at most ${MAX_CUSTOMER_REQUESTS} requests`);
+  }
+  requests.forEach((request, i) => {
+    if (!request || typeof request !== "object" || Array.isArray(request)) {
+      errors.push(`customizeRequests[${i}] must be an object`);
+      return;
+    }
+    for (const field of ["setupId", "itemId", "label"]) {
+      if (typeof request[field] !== "string" || !request[field].trim()) {
+        errors.push(`customizeRequests[${i}].${field} is required`);
+      }
+    }
+    if (!CUSTOMIZE_REQUEST_TYPES.includes(request.requestType)) {
+      errors.push(
+        `customizeRequests[${i}].requestType must be one of: ${CUSTOMIZE_REQUEST_TYPES.join(", ")}`
+      );
+    }
+    if (
+      request.quantity !== undefined &&
+      request.quantity !== null &&
+      (!Number.isInteger(request.quantity) || request.quantity < 0)
+    ) {
+      errors.push(`customizeRequests[${i}].quantity must be an integer >= 0`);
+    }
+    for (const field of ["type", "volume"]) {
+      if (request[field] !== undefined && request[field] !== null && typeof request[field] !== "string") {
+        errors.push(`customizeRequests[${i}].${field} must be a string`);
+      }
+    }
+    if (
+      request.colours !== undefined &&
+      (!Array.isArray(request.colours) || request.colours.some((c) => typeof c !== "string"))
+    ) {
+      errors.push(`customizeRequests[${i}].colours must be an array of strings`);
+    }
+  });
+};
+
+/**
+ * Validate the customer's follow-up requests on an enquiry: package
+ * additions/removals (`changes`), per-item customizations
+ * (`customizeRequests`), or both.
+ */
+export const validateEnquiryRequests = (body) => {
+  const errors = [];
+  const hasChanges = Array.isArray(body?.changes) && body.changes.length > 0;
+  const hasCustomize =
+    Array.isArray(body?.customizeRequests) && body.customizeRequests.length > 0;
+
+  if (!hasChanges && !hasCustomize) {
+    return {
+      valid: false,
+      errors: ["send at least one of changes or customizeRequests"],
+    };
+  }
+  if (body.changes !== undefined && body.changes.length > 0) {
+    errors.push(...validateChangeRequests(body).errors);
+  }
+  if (body.customizeRequests !== undefined) {
+    checkNewCustomizeRequests(body.customizeRequests, errors);
+  }
+  return { valid: errors.length === 0, errors };
+};
+
+export const ENQUIRY_CUSTOMER_RESPONSES = ["Accepted", "Declined"];
+
+/** Validate the customer's answer to the vendor's latest proposal. */
+export const validateEnquiryProposalResponse = (body) => {
+  const errors = [];
+  if (!ENQUIRY_CUSTOMER_RESPONSES.includes(body?.status)) {
+    errors.push(`status must be one of: ${ENQUIRY_CUSTOMER_RESPONSES.join(", ")}`);
+  }
+  if (
+    body?.reason !== undefined &&
+    body.reason !== null &&
+    (typeof body.reason !== "string" || body.reason.length > 500)
+  ) {
+    errors.push("reason must be a string of at most 500 characters");
+  }
+  if (
+    body?.proposalVersion !== undefined &&
+    body.proposalVersion !== null &&
+    !Number.isInteger(body.proposalVersion)
+  ) {
+    errors.push("proposalVersion must be an integer");
+  }
   return { valid: errors.length === 0, errors };
 };
 
