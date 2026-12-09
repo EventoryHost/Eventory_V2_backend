@@ -4,6 +4,8 @@ import { registerEnquiryCounterHooks } from "../services/commercial/enquiryCount
 import {
   AttachmentSchema,
   ChangeRequestSchema,
+  CustomAddOnSchema,
+  CustomizeRequestSchema,
   PackageSnapshotSchema,
   PaymentMilestoneSchema,
   PricingSchema,
@@ -36,6 +38,10 @@ export const PRE_PROPOSAL_STATUSES = [
 
 // Statuses after which nothing about the enquiry can change
 export const TERMINAL_ENQUIRY_STATUSES = ["Converted", "Declined"];
+
+export const ENQUIRY_PROPOSAL_RESPONSES = ["Accepted", "ChangesRequested", "Declined"];
+
+export const DECLINED_BY = ["Vendor", "Customer"];
 
 export const MATCH_STRENGTHS = ["Strong", "Good", "Weak"];
 
@@ -173,6 +179,7 @@ const EnquirySchema = new mongoose.Schema(
     convertedAt: { type: Date, default: null },
     declinedAt: { type: Date, default: null },
     declineReason: { type: String, default: null },
+    declinedBy: { type: String, enum: [...DECLINED_BY, null], default: null },
     // ── Additional Detail Fields ─────────────────────────────
     venueName: {
       type: String,
@@ -224,6 +231,20 @@ const EnquirySchema = new mongoose.Schema(
     // Additions/removals against the package snapshot, and the vendor's
     // decision on each. Same shape as a booking's, so conversion is lossless.
     changeRequests: [ChangeRequestSchema],
+    // Per-item "Customize items" requests (add / change / remove), decided by
+    // the vendor exactly like a booking's.
+    customizeRequests: [CustomizeRequestSchema],
+    customAddOns: { type: [CustomAddOnSchema], default: [] },
+    // The payment plan the vendor proposes; copied into proposal on send and
+    // onto the booking on conversion.
+    paymentMilestones: [PaymentMilestoneSchema],
+    // Bumped every time the vendor sends a proposal that differs from the
+    // last one. Each send is a round the customer answers in proposalResponse.
+    proposalVersion: { type: Number, default: 0 },
+    proposalResponse: {
+      status: { type: String, enum: [...ENQUIRY_PROPOSAL_RESPONSES, null], default: null },
+      respondedAt: { type: Date, default: null },
+    },
     // The "Enquiry for Price" answers, when the customer questioned the price
     // rather than the contents.
     priceEnquiry: {

@@ -12,6 +12,7 @@ import { generateISTId } from "../utils/idGenerator.js";
 import { buildPackageSnapshot, packageGroupIdOf } from "../utils/packageSnapshot.js";
 import { isSameVendor } from "../services/packageVariantService.js";
 import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
+import { applyCustomAddOns } from "../utils/customAddOns.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
 import { resolveVendorActions } from "../services/vendorNotificationService.js";
 import customerWhatsApp from "../services/customerWhatsAppEvents.js";
@@ -608,18 +609,6 @@ const PRICING_FIELDS = [
  * a half-applied edit is not reachable: decisions and the price they were
  * agreed at land together or not at all.
  */
-const customAddOnSignature = (addOn) => ({
-  name: addOn.name,
-  addOnType: addOn.addOnType ?? null,
-  category: addOn.category ?? null,
-  subCategory: addOn.subCategory ?? null,
-  price: addOn.price ?? 0,
-  billingUnit: addOn.billingUnit ?? null,
-  quantity: addOn.quantity ?? 1,
-  image: addOn.image ?? null,
-  details: addOn.details ?? {},
-});
-
 export const updateBooking = async (req, res) => {
   try {
     const validation = validateBookingUpdate(req.body);
@@ -713,32 +702,8 @@ export const updateBooking = async (req, res) => {
       }
     }
 
-    // The client sends the whole list: entries carrying the id of one already
-    // on the booking keep that id and its addedAt, everything else is new.
-    if (Array.isArray(customAddOns)) {
-      const existing = new Map(
-        (booking.customAddOns || []).map((a) => [String(a._id), a])
-      );
-      const before = JSON.stringify(
-        (booking.customAddOns || []).map(customAddOnSignature)
-      );
-      booking.customAddOns = customAddOns.map((addOn) => {
-        const previous = addOn.id ? existing.get(String(addOn.id)) : null;
-        return {
-          ...(previous ? { _id: previous._id, addedAt: previous.addedAt } : {}),
-          name: addOn.name.trim(),
-          addOnType: addOn.addOnType?.trim() || null,
-          category: addOn.category?.trim() || null,
-          subCategory: addOn.subCategory?.trim() || null,
-          price: addOn.price ?? 0,
-          billingUnit: addOn.billingUnit?.trim() || null,
-          quantity: addOn.quantity ?? 1,
-          image: addOn.image || null,
-          details: addOn.details || {},
-        };
-      });
-      const after = JSON.stringify(booking.customAddOns.map(customAddOnSignature));
-      if (before !== after) proposalChanged = true;
+    if (Array.isArray(customAddOns) && applyCustomAddOns(booking, customAddOns)) {
+      proposalChanged = true;
     }
 
     // Read before the plan or the price moves — see unattributedReceived and
