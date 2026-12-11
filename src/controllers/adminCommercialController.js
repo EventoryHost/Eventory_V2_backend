@@ -13,6 +13,7 @@ import {
   NEGOTIATION_MODES,
   MONETIZATION_MODELS,
   SEASON_BUCKETS,
+  EDITABLE_PACKAGE_COMMERCIAL_KEYS,
 } from "../models/schemas/commercialSchemas.js";
 import { RULES_V1 } from "../services/commercial/rules.v1.js";
 import { getActiveRules, clearRuleCache, serializeRules, reviveRules } from "../services/commercial/ruleSetService.js";
@@ -257,6 +258,37 @@ export const getPackageCommercial = async (req, res) => {
     });
   } catch (error) {
     fail(res, error, "Failed to load package commercials");
+  }
+};
+
+/**
+ * POST /api/admin/commercial/packages/:packageId/preview
+ * Body: commercial values as the editor currently holds them (unsaved).
+ * Runs the package review on the stored package with those values laid on
+ * top and returns the result with its diagnosis. Writes nothing — it lets
+ * the editor show "will pass / still blocked" before the EM saves.
+ */
+export const previewPackageCommercial = async (req, res) => {
+  try {
+    const pkg = await findPackage(req.params.packageId);
+    if (!pkg) return res.status(404).json({ success: false, message: "Package not found" });
+
+    const draft = Object.fromEntries(
+      Object.entries(req.body || {}).filter(([k]) => EDITABLE_PACKAGE_COMMERCIAL_KEYS.includes(k)),
+    );
+    const evaluation = await evaluatePackage({ ...pkg, commercial: { ...(pkg.commercial || {}), ...draft } });
+    res.status(200).json({
+      success: true,
+      outcome: evaluation.outcome,
+      reasonCodes: evaluation.reasonCodes,
+      warnings: evaluation.warnings ?? [],
+      diagnosis: evaluation.diagnosis,
+      modes: evaluation.modes,
+      bestCasePrices: evaluation.snapshot?.bestCasePrices ?? null,
+      vendorId: evaluation.vendorId,
+    });
+  } catch (error) {
+    fail(res, error, "Failed to preview package commercials");
   }
 };
 
