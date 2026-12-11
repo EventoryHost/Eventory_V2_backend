@@ -123,6 +123,11 @@ export const PaymentMilestoneSchema = new mongoose.Schema(
     dueDate: { type: Date, default: null },
     status: { type: String, enum: MILESTONE_STATUSES, default: "Pending" },
     receivedDate: { type: Date, default: null },
+    // Set on the milestone that collects one approved event-day extra charge
+    // (Booking.extraCharges, services/extraChargeService.js). Such a
+    // milestone belongs to the charge, not to the vendor's plan: replacing
+    // the plan or repricing the booking leaves it alone.
+    extraChargeId: { type: mongoose.Schema.Types.ObjectId, default: null },
   },
   { _id: true }
 );

@@ -89,6 +89,17 @@ export const mongoLookups = {
   },
 };
 
+/**
+ * The bookings a payment is about: a milestone payment's one booking, a
+ * combined event payment's bookings (Payment.items), or — when `created` —
+ * the bookings a checkout token payment created.
+ */
+function paymentBookingRefs(payment, { created = true } = {}) {
+  if (payment.bookingId) return [payment.bookingId];
+  if (payment.items?.length) return [...new Set(payment.items.map((i) => String(i.bookingId)))];
+  return created ? payment.createdBookingIds : [];
+}
+
 export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, lookups = mongoLookups, getConfig = whatsappConfig } = {}) {
   // Never rejects: a lookup failing must not surface in the caller.
   const safe = (name, fn) => async (...args) => {
@@ -204,7 +215,7 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
     paymentSucceeded: safe("paymentSucceeded", async (payment) => {
       if (off()) return skippedOff;
       if (payment?.status !== "PAID") return { status: "skipped", reason: "payment_not_paid" };
-      const bookingIds = await lookups.bookingIdsFor(payment.bookingId ? [payment.bookingId] : payment.createdBookingIds);
+      const bookingIds = await lookups.bookingIdsFor(paymentBookingRefs(payment));
       return notify("paymentSuccess", {
         customerId: String(payment.customerId),
         dedupeKey: `paymentSuccess:${payment._id}`,
@@ -222,7 +233,7 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
     paymentFailed: safe("paymentFailed", async (payment) => {
       if (off()) return skippedOff;
       if (payment?.status !== "FAILED") return { status: "skipped", reason: "payment_not_failed" };
-      const bookingIds = payment.bookingId ? await lookups.bookingIdsFor([payment.bookingId]) : [];
+      const bookingIds = await lookups.bookingIdsFor(paymentBookingRefs(payment, { created: false }));
       return notify("paymentFailed", {
         customerId: String(payment.customerId),
         dedupeKey: `paymentFailed:${payment._id}`,
@@ -265,6 +276,44 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
           milestoneTitle: trimmed(milestone.title) || "instalment",
           bookingId: booking.bookingId,
           dueDate: formatDate(milestone.dueDate),
+        },
+      });
+    }),
+
+    // 10d. The event's final bill opened (utils/finalBill.js): ONE message
+    // for the whole event — package balances and approved extra charges
+    // across its bookings — on the approved payment-reminder template.
+    // `group` = { key, bookings, amount, dueDate }.
+    finalBillReady: safe("finalBillReady", async (group) => {
+      if (off()) return skippedOff;
+      const first = group.bookings[0];
+      return notify("paymentReminder", {
+        ...bookingRecipient(first),
+        dedupeKey: `finalBill:${group.key}`,
+        refs: { bookingId: first.bookingId },
+        vars: {
+          amount: formatAmount(group.amount),
+          milestoneTitle: "Final bill",
+          bookingId: group.bookings.map((b) => b.bookingId).join(", "),
+          dueDate: formatDate(group.dueDate),
+        },
+      });
+    }),
+
+    // 10e. The final bill is still unpaid the day after the event. Once.
+    finalBillOverdue: safe("finalBillOverdue", async (group, expiresAt) => {
+      if (off()) return skippedOff;
+      const first = group.bookings[0];
+      return notify("paymentOverdue", {
+        ...bookingRecipient(first),
+        dedupeKey: `finalBillOverdue:${group.key}`,
+        refs: { bookingId: first.bookingId },
+        expiresAt,
+        vars: {
+          amount: formatAmount(group.amount),
+          milestoneTitle: "Final bill",
+          bookingId: group.bookings.map((b) => b.bookingId).join(", "),
+          dueDate: formatDate(group.dueDate),
         },
       });
     }),

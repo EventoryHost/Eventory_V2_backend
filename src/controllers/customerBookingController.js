@@ -1,10 +1,13 @@
 import mongoose from "mongoose";
+import { customerChargeView } from "../services/extraChargeService.js";
 import Vendor from "../models/Vendor.js";
 import Booking, {
   PRE_ACCEPTANCE_STATUSES,
   TERMINAL_STATUSES,
   eventDayStarted,
+  eventGroupFilter,
   isEventDay,
+  isFullyPaid,
   slotOccupyingFilter,
 } from "../models/Booking.js";
 import Package from "../models/Package.js";
@@ -13,7 +16,7 @@ import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
 import { parseSlotRange } from "../utils/packageAvailability.js";
 import { utcDayRange } from "../utils/dateRange.js";
 import { syncPackageBooked } from "./bookingController.js";
-import { getOrCreateInvoiceForBooking, renderInvoicePdf } from "../services/invoiceService.js";
+import { getOrCreateFinalInvoice, getOrCreateInvoiceForBooking, renderFinalInvoicePdf, renderInvoicePdf } from "../services/invoiceService.js";
 import { withPricingBreakdown } from "../utils/pricingBreakdown.js";
 import { round2 } from "../utils/money.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
@@ -227,6 +230,109 @@ export const getBookings = async (req, res) => {
 };
 
 /**
+ * Everything the customer's booking detail shows for one booking, from its
+ * stored (lean) document. Shared by GET /:bookingId and GET /:bookingId/group
+ * so both return the identical shape.
+ */
+async function buildBookingDetail(stored) {
+  const booking = withNegotiationDefaults(stored);
+  // Event-day extra charges, as the customer sees them: no audit trail,
+  // admin notes or actor ids (extraChargeService.customerChargeView).
+  booking.extraCharges = (stored.extraCharges || []).map((c) => customerChargeView(stored, c));
+
+  // Same vendorId String/ObjectId mismatch as getBookings above — .populate()
+  // here 500s every booking detail page whose vendorId holds a "VEN..."
+  // business-id string. Resolved through the shared fallback instead,
+  // assigned back onto the same field so the response shape is unchanged.
+  booking.vendorId = (await resolveVendorForPackage(booking.vendorId)) || null;
+
+  // Price breakdown — REWRITTEN 2026-08-27: Booking.js's ChargeSchema/
+  // charges[] is gone vendor-side (prod merge), replaced by a `pricing`
+  // object (cumulative additions/deductions + a tax rate). Reuses the
+  // vendor's own utils/pricingBreakdown.js (withPricingBreakdown) rather
+  // than re-deriving the math here, then reshapes it into the SAME
+  // response fields this endpoint already returned (charges[]/subtotal/
+  // taxAmount/discountAmount/...) so nothing downstream of this response
+  // needs to change. A synthesized charges[] display array is built from
+  // the breakdown's rows purely for that shape compatibility — it is
+  // never stored, just rendered here.
+  const { pricingBreakdown } = withPricingBreakdown(booking);
+  const discountRow = pricingBreakdown.deductions.find((d) => d.key === "discountAllowed");
+  const charges = [
+    { label: booking.packageSnapshot?.name || "Package", amount: pricingBreakdown.originalPackagePrice, type: "Base" },
+    ...pricingBreakdown.additions.map((a) => ({ label: a.label, amount: a.amount, type: "Fee" })),
+    ...pricingBreakdown.deductions.filter((d) => d.key !== "discountAllowed").map((d) => ({ label: d.label, amount: d.amount, type: "Fee" })),
+    // Only show a tax row when GST actually applies (the vendor set a
+    // rate) — no "Taxes (0% GST): ₹0" clutter on a GST-free package. Same
+    // as invoiceService.js's own `if (invoice.taxAmount)` guard.
+    ...(pricingBreakdown.tax.amount ? [{ label: pricingBreakdown.tax.label, amount: pricingBreakdown.tax.amount, type: "Tax" }] : []),
+  ];
+  // Convenience fee (platform fee) — a real amount frozen onto the
+  // Booking at creation (from the checkout quote). It is NOT folded
+  // into booking.totalAmount (which is the per-line package+addons+GST
+  // figure, matching paymentMilestones); it's a separate line, so
+  // grandTotal below is the true "what the customer owes in full". null
+  // when the checkout quote couldn't compute one.
+  const convenienceFee = booking.convenienceFee ?? null;
+  const grandTotal = round2((booking.totalAmount || 0) + (convenienceFee || 0));
+
+  const priceBreakdown = {
+    charges,
+    subtotal: pricingBreakdown.subtotal,
+    taxAmount: pricingBreakdown.tax.amount,
+    discountAmount: discountRow ? Math.abs(discountRow.amount) : 0,
+    convenienceFee,
+    convenienceFeeBreakdown: booking.convenienceFeeBreakdown ?? null,
+    totalAmount: booking.totalAmount,
+    grandTotal,
+    totalReceived: booking.totalReceived,
+    amountDue: Math.max(0, grandTotal - (booking.totalReceived || 0)),
+  };
+
+  // Payment timeline — Booking.paymentMilestones already carries
+  // status/receivedDate per milestone (Step 19); just ordered
+  // chronologically for display (nulls — a non-numeric vendor dueDays
+  // label, see Step 14 — sort last rather than first).
+  const paymentTimeline = [...(booking.paymentMilestones || [])].sort((a, b) => {
+    if (!a.dueDate) return 1;
+    if (!b.dueDate) return -1;
+    return new Date(a.dueDate) - new Date(b.dueDate);
+  });
+
+  // Cancellation policy — fetched LIVE from the current Package, not a
+  // locked snapshot (Booking.packageSnapshot doesn't capture policy
+  // fields — only Step 19's original scope of name/price/image/
+  // vendorType/variantType). FLAGGED: if the vendor edits their policy
+  // after this booking was made, this shows the CURRENT policy, not
+  // necessarily what applied when the customer actually booked. Not
+  // retrofitted into Step 19 without confirming that's wanted — a real,
+  // known limitation, not silently glossed over.
+  const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
+
+  // EM contact — genuinely blocked, not guessed at. See info.txt PART 5
+  // Flag #2: no EM/Admin model or em_owner-style field exists anywhere
+  // in this codebase (Booking.js has no such field), and whether an
+  // EM/Admin portal already exists elsewhere is still an open question.
+  const emContact = {
+    available: false,
+    note: "No EM/Admin system exists in this codebase yet (see info.txt PART 5 Flag #2) — nothing real to surface here rather than a fabricated contact.",
+  };
+
+  return {
+    booking,
+    priceBreakdown,
+    // The keyed rows behind charges[] above (originalPackagePrice,
+    // itemsAdded/addonsAdded, itemsRemoved/addonsRemoved, discountAllowed,
+    // tax) — the Review Proposal screen labels each one individually,
+    // which the flattened charges[] can't express.
+    pricingBreakdown,
+    paymentTimeline,
+    cancellationPolicy,
+    emContact,
+  };
+}
+
+/**
  * @desc Expanded booking detail — Phase 5 Step 21. Ownership-scoped (a
  * booking that exists but belongs to another customer 404s, same as
  * everywhere else in this codebase — never leaks existence). Accepts
@@ -242,101 +348,54 @@ export const getBookingDetail = async (req, res) => {
 
     const stored = await Booking.findOne(query).lean();
     if (!stored) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
-    const booking = withNegotiationDefaults(stored);
-
-    // Same vendorId String/ObjectId mismatch as getBookings above — .populate()
-    // here 500s every booking detail page whose vendorId holds a "VEN..."
-    // business-id string. Resolved through the shared fallback instead,
-    // assigned back onto the same field so the response shape is unchanged.
-    booking.vendorId = (await resolveVendorForPackage(booking.vendorId)) || null;
-
-    // Price breakdown — REWRITTEN 2026-08-27: Booking.js's ChargeSchema/
-    // charges[] is gone vendor-side (prod merge), replaced by a `pricing`
-    // object (cumulative additions/deductions + a tax rate). Reuses the
-    // vendor's own utils/pricingBreakdown.js (withPricingBreakdown) rather
-    // than re-deriving the math here, then reshapes it into the SAME
-    // response fields this endpoint already returned (charges[]/subtotal/
-    // taxAmount/discountAmount/...) so nothing downstream of this response
-    // needs to change. A synthesized charges[] display array is built from
-    // the breakdown's rows purely for that shape compatibility — it is
-    // never stored, just rendered here.
-    const { pricingBreakdown } = withPricingBreakdown(booking);
-    const discountRow = pricingBreakdown.deductions.find((d) => d.key === "discountAllowed");
-    const charges = [
-      { label: booking.packageSnapshot?.name || "Package", amount: pricingBreakdown.originalPackagePrice, type: "Base" },
-      ...pricingBreakdown.additions.map((a) => ({ label: a.label, amount: a.amount, type: "Fee" })),
-      ...pricingBreakdown.deductions.filter((d) => d.key !== "discountAllowed").map((d) => ({ label: d.label, amount: d.amount, type: "Fee" })),
-      // Only show a tax row when GST actually applies (the vendor set a
-      // rate) — no "Taxes (0% GST): ₹0" clutter on a GST-free package. Same
-      // as invoiceService.js's own `if (invoice.taxAmount)` guard.
-      ...(pricingBreakdown.tax.amount ? [{ label: pricingBreakdown.tax.label, amount: pricingBreakdown.tax.amount, type: "Tax" }] : []),
-    ];
-    // Convenience fee (platform fee) — a real amount frozen onto the
-    // Booking at creation (from the checkout quote). It is NOT folded
-    // into booking.totalAmount (which is the per-line package+addons+GST
-    // figure, matching paymentMilestones); it's a separate line, so
-    // grandTotal below is the true "what the customer owes in full". null
-    // when the checkout quote couldn't compute one.
-    const convenienceFee = booking.convenienceFee ?? null;
-    const grandTotal = round2((booking.totalAmount || 0) + (convenienceFee || 0));
-
-    const priceBreakdown = {
-      charges,
-      subtotal: pricingBreakdown.subtotal,
-      taxAmount: pricingBreakdown.tax.amount,
-      discountAmount: discountRow ? Math.abs(discountRow.amount) : 0,
-      convenienceFee,
-      convenienceFeeBreakdown: booking.convenienceFeeBreakdown ?? null,
-      totalAmount: booking.totalAmount,
-      grandTotal,
-      totalReceived: booking.totalReceived,
-      amountDue: Math.max(0, grandTotal - (booking.totalReceived || 0)),
-    };
-
-    // Payment timeline — Booking.paymentMilestones already carries
-    // status/receivedDate per milestone (Step 19); just ordered
-    // chronologically for display (nulls — a non-numeric vendor dueDays
-    // label, see Step 14 — sort last rather than first).
-    const paymentTimeline = [...(booking.paymentMilestones || [])].sort((a, b) => {
-      if (!a.dueDate) return 1;
-      if (!b.dueDate) return -1;
-      return new Date(a.dueDate) - new Date(b.dueDate);
-    });
-
-    // Cancellation policy — fetched LIVE from the current Package, not a
-    // locked snapshot (Booking.packageSnapshot doesn't capture policy
-    // fields — only Step 19's original scope of name/price/image/
-    // vendorType/variantType). FLAGGED: if the vendor edits their policy
-    // after this booking was made, this shows the CURRENT policy, not
-    // necessarily what applied when the customer actually booked. Not
-    // retrofitted into Step 19 without confirming that's wanted — a real,
-    // known limitation, not silently glossed over.
-    const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
-
-    // EM contact — genuinely blocked, not guessed at. See info.txt PART 5
-    // Flag #2: no EM/Admin model or em_owner-style field exists anywhere
-    // in this codebase (Booking.js has no such field), and whether an
-    // EM/Admin portal already exists elsewhere is still an open question.
-    const emContact = {
-      available: false,
-      note: "No EM/Admin system exists in this codebase yet (see info.txt PART 5 Flag #2) — nothing real to surface here rather than a fabricated contact.",
-    };
-
-    return res.status(200).json({
-      status: "SUCCESS",
-      booking,
-      priceBreakdown,
-      // The keyed rows behind charges[] above (originalPackagePrice,
-      // itemsAdded/addonsAdded, itemsRemoved/addonsRemoved, discountAllowed,
-      // tax) — the Review Proposal screen labels each one individually,
-      // which the flattened charges[] can't express.
-      pricingBreakdown,
-      paymentTimeline,
-      cancellationPolicy,
-      emContact,
-    });
+    const detail = await buildBookingDetail(stored);
+    return res.status(200).json({ status: "SUCCESS", ...detail });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to fetch booking detail", error: error.message });
+  }
+};
+
+// One event can't sensibly hold more vendors than this; it also caps the
+// work of one request (each booking's detail reads its package's policy).
+const MAX_GROUP_BOOKINGS = 50;
+
+/**
+ * @desc Every booking in the opened booking's event group (see
+ * Booking.eventGroupId / eventGroupFilter), each in the same shape as
+ * GET /:bookingId — what the Booking Details page renders as one event.
+ * The opened booking is always included and listed first; the rest follow
+ * by event date then creation. Ownership-scoped like every route here.
+ * @route GET /api/customer/bookings/:bookingId/group
+ */
+export const getBookingGroup = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+
+    const focal = await Booking.findOne(query).lean();
+    if (!focal) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+
+    const siblings = await Booking.find({
+      ...eventGroupFilter(focal),
+      // eventGroupFilter scopes by the focal booking's own customerId, which
+      // the lookup above already proved is this customer — restated anyway
+      // so a future change to the filter can never widen this endpoint.
+      customerId: req.customer._id,
+      _id: { $ne: focal._id },
+    })
+      .sort({ eventDate: 1, createdAt: 1 })
+      .limit(MAX_GROUP_BOOKINGS - 1)
+      .lean();
+
+    const bookings = await Promise.all([focal, ...siblings].map(buildBookingDetail));
+    return res.status(200).json({
+      status: "SUCCESS",
+      eventGroupId: focal.eventGroupId ?? null,
+      focalBookingId: focal.bookingId,
+      bookings,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to fetch this event's bookings", error: error.message });
   }
 };
 
@@ -552,8 +611,20 @@ export const getInvoicePdf = async (req, res) => {
     }
 
     // pocName, not businessName — the customer-facing invoice must show the
-    // vendor's real name, never their business name (2026-09-14).
-    const vendor = await Vendor.findById(booking.vendorId).select("pocName city").lean();
+    // vendor's real name, never their business name (2026-09-14). vendorId
+    // holds a "VEN…" id or an _id; findById alone threw on the former.
+    const vendor = await resolveVendorForPackage(booking.vendorId, "pocName city");
+
+    // Fully paid: the FINAL invoice (package, extra charges, service fee,
+    // every payment). Before that, the provisional one, as before.
+    if (isFullyPaid(booking)) {
+      const final = await getOrCreateFinalInvoice(booking, vendor);
+      const pdf = await renderFinalInvoicePdf(final);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="invoice-${final.invoiceNumber}.pdf"`);
+      return res.status(200).send(pdf);
+    }
+
     const invoice = await getOrCreateInvoiceForBooking(booking, vendor);
     const pdfBuffer = await renderInvoicePdf(invoice, booking);
 

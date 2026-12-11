@@ -92,6 +92,28 @@ export const istDayRange = (eventDate) => {
   return { start, end: new Date(start.getTime() + DAY_MS), key: `${y}-${pad(m + 1)}-${pad(d)}` };
 };
 
+/**
+ * Mongo filter for every booking in `booking`'s event group, always scoped
+ * to that booking's customer. Bookings from one checkout share eventGroupId;
+ * a booking without one (made outside checkout) groups with the customer's
+ * other group-less bookings of the same event type on the same IST day —
+ * the rule the customer pages used before eventGroupId existed.
+ */
+export const eventGroupFilter = (booking) => {
+  // Without an owner there is nothing safe to group by: customerId null
+  // would match every other walk-in booking in the system.
+  if (!booking.customerId) return { _id: booking._id };
+  const scope = { customerId: booking.customerId };
+  if (booking.eventGroupId) return { ...scope, eventGroupId: booking.eventGroupId };
+  const day = istDayRange(booking.eventDate);
+  return {
+    ...scope,
+    eventGroupId: null,
+    eventType: booking.eventType ?? null,
+    ...(day ? { eventDate: { $gte: day.start, $lt: day.end } } : { _id: booking._id }),
+  };
+};
+
 // "HH:MM" -> minutes past midnight, or null when absent/unparseable.
 const slotMinutes = (t) => {
   const match = /^(\d{1,2}):(\d{2})$/.exec(String(t ?? "").trim());
@@ -216,6 +238,89 @@ const IssueSchema = new mongoose.Schema(
     status: { type: String, enum: ISSUE_STATUSES, default: "Open" },
     raisedAt: { type: Date, default: Date.now },
     resolvedAt: { type: Date, default: null },
+  },
+  { _id: true }
+);
+
+// ─── Event-day extra charges ────────────────────────────────
+// Something the customer asked for at the venue that the package doesn't
+// cover ("a second flower arch"). The vendor (or Eventory on their behalf)
+// raises it with a reason and proof; it is NOT payable until the customer
+// approves it — or Eventory records an in-person approval, with a note.
+// Approving adds it to pricing.additionalCharges and to the payment plan as
+// its own milestone (milestoneId), so the totals keep adding up. See
+// services/extraChargeService.js for every transition.
+//
+//   Pending   — raised, waiting for the customer. Blocks the payment that
+//               settles the package (the final payment) until answered.
+//   Approved  — part of the total; collected by its milestone.
+//   OnHold    — the customer asked about it (a help ticket, holdTicket).
+//               Never payable; Eventory approves or removes it.
+//   Removed   — Eventory took it off. Never payable.
+//   Withdrawn — the vendor took it back before it was approved.
+export const EXTRA_CHARGE_STATUSES = ["Pending", "Approved", "OnHold", "Removed", "Withdrawn"];
+export const EXTRA_CHARGE_OPEN_STATUSES = ["Pending", "OnHold"];
+export const MAX_EXTRA_CHARGES = 20;
+export const MAX_EXTRA_CHARGE_PHOTOS = 5;
+// A vendor can raise charges from the start of the event's IST day until
+// this long after the event ends (the same 48 hours as post-event issues).
+export const EXTRA_CHARGE_WINDOW_HOURS = ISSUE_WINDOW_HOURS;
+
+const ChargeActorSchema = new mongoose.Schema(
+  {
+    kind: { type: String, enum: ["Vendor", "Customer", "Admin"], required: true },
+    // Who, for the audit trail: a vendor/customer id, or the admin's name.
+    id: { type: String, default: null },
+    name: { type: String, default: null, trim: true, maxlength: 120 },
+  },
+  { _id: false }
+);
+
+// One line of a charge's audit trail. Append-only.
+const ExtraChargeEventSchema = new mongoose.Schema(
+  {
+    at: { type: Date, default: Date.now },
+    action: {
+      type: String,
+      enum: ["raised", "approved", "held", "removed", "withdrawn", "paid", "repriced"],
+      required: true,
+    },
+    by: { type: ChargeActorSchema, required: true },
+    from: { type: String, default: null },
+    to: { type: String, default: null },
+    note: { type: String, default: null, trim: true, maxlength: 1000 },
+  },
+  { _id: false }
+);
+
+const ExtraChargeSchema = new mongoose.Schema(
+  {
+    title: { type: String, required: true, trim: true, maxlength: 80 },
+    reason: { type: String, default: null, trim: true, maxlength: 500 },
+    proofPhotos: { type: [String], default: [] },
+    // The vendor's price before GST; tax is added at the booking's rate
+    // (pricing.taxRatePct) exactly as the pricing breakdown adds it, and
+    // total is what the customer approves and pays (amount + tax).
+    amount: { type: Number, required: true, min: 0.01 },
+    taxRatePct: { type: Number, default: 0 },
+    // The package's GST is inclusive: the amount already includes it.
+    taxIncluded: { type: Boolean, default: false },
+    tax: { type: Number, default: 0 },
+    total: { type: Number, required: true },
+    status: { type: String, enum: EXTRA_CHARGE_STATUSES, default: "Pending" },
+    raisedBy: { type: ChargeActorSchema, required: true },
+    raisedAt: { type: Date, default: Date.now },
+    // Approved / Removed / Withdrawn: who and when.
+    decidedBy: { type: ChargeActorSchema, default: null },
+    decidedAt: { type: Date, default: null },
+    // Admin approvals ("approved in person") and removals carry a note.
+    decisionNote: { type: String, default: null, trim: true, maxlength: 1000 },
+    // OnHold: the customer's help ticket about it.
+    holdTicket: { type: String, default: null },
+    heldAt: { type: Date, default: null },
+    // Approved: the payment milestone that collects it.
+    milestoneId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    history: { type: [ExtraChargeEventSchema], default: [] },
   },
   { _id: true }
 );
@@ -363,6 +468,17 @@ const BookingSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+
+    // The customer's EVENT this booking belongs to: every booking created
+    // from one checkout shares that CheckoutSession's _id here. The customer
+    // Booking Details page shows the whole group as one event (each event
+    // type/slot its own section), and the combined event payment
+    // (POST /api/customer/payments/event-milestones) only pays milestones
+    // inside one group. null for bookings made outside checkout (vendor
+    // walk-ins, enquiries, admin) — those fall back to "same customer, same
+    // event type, same IST day" (see eventGroupFilter below). Older checkout
+    // bookings are backfilled by migrate_booking_event_groups.mjs.
+    eventGroupId: { type: String, default: null, index: true },
 
     // Customer info (embedded) — this is the point-in-time snapshot of who
     // booked (same intent as packageSnapshot below): it is NOT kept in sync
@@ -634,6 +750,8 @@ const BookingSchema = new mongoose.Schema(
     groundStaff: { type: GroundStaffSchema, default: null },
     // Changes the customer asks for on the event day — see DayRequestSchema.
     dayRequests: { type: [DayRequestSchema], default: [] },
+    // Event-day extra charges — see ExtraChargeSchema.
+    extraCharges: { type: [ExtraChargeSchema], default: [] },
 
     // Vendor-private note from the "Calendar Note" section
     calendarNote: {
@@ -701,6 +819,8 @@ BookingSchema.index({ vendorId: 1, eventDate: 1 });
 // tabs, sorted/filtered by status or event date) once that endpoint exists.
 BookingSchema.index({ customerId: 1, status: 1 });
 BookingSchema.index({ customerId: 1, eventDate: 1 });
+// The admin queue of charges waiting on someone (Pending / OnHold).
+BookingSchema.index({ "extraCharges.status": 1 }, { sparse: true });
 // Resolves a ground-contact link (GET /api/ground/:code). Partial so the
 // many bookings without a ground contact don't collide on a missing code.
 BookingSchema.index(
