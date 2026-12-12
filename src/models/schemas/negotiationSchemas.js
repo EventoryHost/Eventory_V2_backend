@@ -123,6 +123,11 @@ export const PaymentMilestoneSchema = new mongoose.Schema(
     dueDate: { type: Date, default: null },
     status: { type: String, enum: MILESTONE_STATUSES, default: "Pending" },
     receivedDate: { type: Date, default: null },
+    // Set on the milestone that collects one approved event-day extra charge
+    // (Booking.extraCharges, services/extraChargeService.js). Such a
+    // milestone belongs to the charge, not to the vendor's plan: replacing
+    // the plan or repricing the booking leaves it alone.
+    extraChargeId: { type: mongoose.Schema.Types.ObjectId, default: null },
   },
   { _id: true }
 );
@@ -138,6 +143,81 @@ export const AttachmentSchema = new mongoose.Schema(
     contentType: { type: String, default: null },
     sizeBytes: { type: Number, default: null, min: 0 },
     uploadedAt: { type: Date, default: Date.now },
+  },
+  { _id: true }
+);
+
+// PDP "Customize items" workshop requests — added 2026-08-27 per the
+// frontend team's exact request (their suggested shape, used verbatim).
+// DELIBERATELY SEPARATE from ChangeRequestSchema/changeRequests above,
+// which already covers a similar-in-spirit "customer requests an item
+// change, vendor decides" concept but a different shape (changeType Add/
+// Remove only, no "change" type; category/item free text, no setupId;
+// no colour/type/volume). Confirmed with the user before adding this
+// rather than trying to force the frontend's shape into changeRequests or
+// guessing how the two should reconcile — flagged here as a likely future
+// duplication worth resolving with whoever owns changeRequests, not
+// silently merged. See CartItem.js's CustomizeRequestSchema for the
+// customer-side origin of this same shape (Cart -> CheckoutSession line ->
+// here, unchanged at each hop). Accept-and-store only, same as upstream —
+// no validation against the package's actual item catalog.
+export const CustomizeRequestSchema = new mongoose.Schema(
+  {
+    setupId: { type: String, required: true },
+    itemId: { type: String, required: true },
+    requestType: { type: String, enum: ["change", "add", "remove"], required: true },
+    label: { type: String, required: true, trim: true },
+    quantity: { type: Number, default: null, min: 0 },
+    type: { type: String, default: null, trim: true },
+    colours: { type: [String], default: [] },
+    volume: { type: String, default: null, trim: true },
+    // Added 2026-09-22 with `_id: true` below, so the vendor can decide each
+    // request individually from the booking details screen. Reuses
+    // CHANGE_REQUEST_STATUSES rather than minting a parallel enum — the
+    // decision a vendor makes here is the same` Pending/Accepted/Rejected
+    // decision changeRequests already carries, even though the two request
+    // shapes stay separate (see this schema's own comment above).
+    status: {
+      type: String,
+      enum: CHANGE_REQUEST_STATUSES,
+      default: "Pending",
+    },
+    // When the vendor last decided this request — stamped by updateBooking,
+    // same as ChangeRequestSchema's own respondedAt.
+    respondedAt: { type: Date, default: null },
+    // When the customer sent it. Requests carried from checkout predate the
+    // field; ones sent later from "Still needs changes" on Review Proposal
+    // carry it, so the vendor can tell a follow-up round apart.
+    requestedAt: { type: Date, default: null },
+    // The vendor's optional reason when rejecting — see ChangeRequestSchema.
+    vendorNote: { type: String, default: null, trim: true, maxlength: 500 },
+  },
+  // `_id: true` — was false until 2026-09-22. The vendor's accept/decline
+  // addresses one request by id, so ids must be STABLE: Mongoose mints a
+  // fresh _id every time it hydrates a subdocument that has none stored, so
+  // an id read in a GET would not match the one a later PUT resolves
+  // against. scripts/backfill-customize-request-ids.mjs persists ids on
+  // every already-stored booking; run it before relying on this.
+  { _id: true }
+);
+
+// An add-on the vendor offers on top of the package while answering the
+// customer's requests. The top-level fields are what list screens read;
+// `details` keeps the full add-on exactly as the vendor's package add-on
+// form produced it (vendor-type specific: physicalSpec, materialOptions,
+// spaceDetails, ...).
+export const CustomAddOnSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true },
+    addOnType: { type: String, default: null, trim: true },
+    category: { type: String, default: null, trim: true },
+    subCategory: { type: String, default: null, trim: true },
+    price: { type: Number, default: 0, min: 0 },
+    billingUnit: { type: String, default: null, trim: true },
+    quantity: { type: Number, default: 1, min: 1 },
+    image: { type: String, default: null },
+    details: { type: mongoose.Schema.Types.Mixed, default: {} },
+    addedAt: { type: Date, default: Date.now },
   },
   { _id: true }
 );

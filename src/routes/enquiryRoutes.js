@@ -9,6 +9,7 @@ import {
   updateEnquiry,
   convertEnquiryToBooking,
   declineEnquiry,
+  respondToEnquiryProposal,
   sendProposal,
   saveDraft,
 } from "../controllers/enquiryController.js";
@@ -636,6 +637,10 @@ router.put("/:enquiryId/status", updateEnquiryStatus);
  *       request always refers to what the customer was actually quoted.
  *       Requests land as Pending and carry no weight in the pricing until the
  *       vendor accepts them. Moves a pre-proposal enquiry to "InDiscussion".
+ *       Sent after a proposal (ProposalSent) it is a revision: the enquiry goes
+ *       back to "InDiscussion", proposalResponse becomes ChangesRequested and
+ *       the vendor's response window restarts. Send `changes`,
+ *       `customizeRequests`, or both.
  *     tags: [Enquiries]
  *     parameters:
  *       - in: path
@@ -649,11 +654,9 @@ router.put("/:enquiryId/status", updateEnquiryStatus);
  *         application/json:
  *           schema:
  *             type: object
- *             required: [changes]
  *             properties:
  *               changes:
  *                 type: array
- *                 minItems: 1
  *                 items:
  *                   type: object
  *                   required: [changeType, category, item]
@@ -674,6 +677,32 @@ router.put("/:enquiryId/status", updateEnquiryStatus);
  *                     qty:
  *                       type: number
  *                       default: 1
+ *               customizeRequests:
+ *                 type: array
+ *                 description: Per-item customizations, the same shape a booking carries.
+ *                 items:
+ *                   type: object
+ *                   required: [setupId, itemId, requestType, label]
+ *                   properties:
+ *                     setupId:
+ *                       type: string
+ *                     itemId:
+ *                       type: string
+ *                     requestType:
+ *                       type: string
+ *                       enum: [change, add, remove]
+ *                     label:
+ *                       type: string
+ *                     quantity:
+ *                       type: integer
+ *                     type:
+ *                       type: string
+ *                     colours:
+ *                       type: array
+ *                       items:
+ *                         type: string
+ *                     volume:
+ *                       type: string
  *     responses:
  *       201:
  *         description: Change requests submitted
@@ -690,11 +719,16 @@ router.post("/:enquiryId/change-requests", requestEnquiryChanges);
  * @swagger
  * /api/enquiries/{enquiryId}:
  *   put:
- *     summary: Apply the vendor's edits while customising a proposal
+ *     summary: Apply the vendor's edits to an enquiry, and send them as a proposal
  *     description: |
- *       Saves the accept/reject decisions and the pricing they were agreed at in
- *       one call, so a half-applied edit is not reachable. Sending the proposal
- *       is a separate, explicit step.
+ *       Saves the decisions on the customer's requests and the pricing, payment
+ *       plan and custom add-ons they were agreed at in one call, so a
+ *       half-applied edit is not reachable. With `send: true` the saved terms go
+ *       to the customer: the enquiry moves to ProposalSent and, when anything
+ *       changed since the last round, proposalVersion is bumped. Sending is
+ *       refused (409 REQUESTS_UNDECIDED) while any request is still Pending.
+ *       Custom add-on prices are not added here; the client carries them on
+ *       pricing.addonsAdded.
  *     tags: [Enquiries]
  *     parameters:
  *       - in: path
@@ -724,17 +758,77 @@ router.post("/:enquiryId/change-requests", requestEnquiryChanges);
  *                       enum: [Pending, Accepted, Rejected]
  *                     qty:
  *                       type: number
+ *                     vendorNote:
+ *                       type: string
+ *               customizeRequests:
+ *                 type: array
+ *                 description: The vendor's decision on each per-item customization.
+ *                 items:
+ *                   type: object
+ *                   required: [id]
+ *                   properties:
+ *                     id:
+ *                       type: string
+ *                     status:
+ *                       type: string
+ *                       enum: [Pending, Accepted, Rejected]
+ *                     vendorNote:
+ *                       type: string
  *               pricing:
  *                 $ref: '#/components/schemas/EnquiryPricing'
+ *               paymentMilestones:
+ *                 type: array
+ *                 description: The whole plan; must add up to the enquiry total.
+ *                 items:
+ *                   type: object
+ *                   required: [title, amount]
+ *                   properties:
+ *                     id:
+ *                       type: string
+ *                     title:
+ *                       type: string
+ *                     percentage:
+ *                       type: number
+ *                     amount:
+ *                       type: number
+ *                     dueDate:
+ *                       type: string
+ *                       format: date-time
+ *               customAddOns:
+ *                 type: array
+ *                 description: The whole list. An entry with the id of a stored add-on keeps it.
+ *                 items:
+ *                   type: object
+ *                   required: [name]
+ *                   properties:
+ *                     id:
+ *                       type: string
+ *                     name:
+ *                       type: string
+ *                     category:
+ *                       type: string
+ *                     price:
+ *                       type: number
+ *                     quantity:
+ *                       type: integer
+ *                     billingUnit:
+ *                       type: string
+ *                     details:
+ *                       type: object
  *               notes:
  *                 type: string
+ *               send:
+ *                 type: boolean
+ *                 description: Send the saved terms to the customer as a proposal.
  *     responses:
  *       200:
- *         description: Enquiry updated
+ *         description: Enquiry updated, or proposal sent
  *       400:
  *         description: Validation failed or enquiry is in a terminal status
  *       404:
- *         description: Enquiry or change request not found
+ *         description: Enquiry or request not found
+ *       409:
+ *         description: Sending with requests still undecided
  *       500:
  *         description: Server error
  */
@@ -947,5 +1041,49 @@ router.post("/:enquiryId/convert", convertEnquiryToBooking);
  *         description: Server error
  */
 router.put("/:enquiryId/decline", declineEnquiry);
+
+/**
+ * @swagger
+ * /api/enquiries/{enquiryId}/proposal-response:
+ *   put:
+ *     summary: The customer's answer to the vendor's latest proposal
+ *     description: |
+ *       Declined closes the enquiry (declinedBy "Customer"). Accepted records the
+ *       answer; converting to a booking stays with POST /{enquiryId}/convert.
+ *       Only while the enquiry is ProposalSent. A proposalVersion other than
+ *       the latest is refused with 409 PROPOSAL_CHANGED.
+ *     tags: [Enquiries]
+ *     parameters:
+ *       - in: path
+ *         name: enquiryId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [status]
+ *             properties:
+ *               status:
+ *                 type: string
+ *                 enum: [Accepted, Declined]
+ *               reason:
+ *                 type: string
+ *               proposalVersion:
+ *                 type: integer
+ *     responses:
+ *       200:
+ *         description: Answer recorded
+ *       400:
+ *         description: Validation failed or enquiry is closed
+ *       404:
+ *         description: Enquiry not found
+ *       409:
+ *         description: No proposal waiting, or the proposal changed
+ */
+router.put("/:enquiryId/proposal-response", respondToEnquiryProposal);
 
 export default router;

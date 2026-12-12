@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Booking, {
+  EXTRA_CHARGE_OPEN_STATUSES,
   PRE_ACCEPTANCE_STATUSES,
   TERMINAL_STATUSES,
   isFullyPaid,
@@ -7,9 +8,7 @@ import Booking, {
 import Package from "../models/Package.js";
 import Customer from "../models/Customer.js";
 import { generateISTId } from "../utils/idGenerator.js";
-import { snapshotDeliverables } from "../utils/packageDeliverables.js";
-import { packageCoverImage } from "../utils/packageCoverImage.js";
-import { getEffectivePackagePrice } from "../utils/packagePrice.js";
+import { buildPackageSnapshot, packageGroupIdOf } from "../utils/packageSnapshot.js";
 import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
 import { normalizePhone } from "../utils/phone.js";
 import { applyPricingBreakdown } from "../utils/pricingBreakdown.js";
@@ -18,6 +17,7 @@ import {
   mergeAdditionalChargesIntoFinal,
 } from "../utils/additionalCharges.js";
 import { round2 } from "../utils/money.js";
+import { approvedChargesAmount } from "../services/extraChargeService.js";
 import { resolveVendorRefId } from "../utils/resolveVendor.js";
 import { generateGroundCode } from "../utils/groundLink.js";
 import {
@@ -37,6 +37,7 @@ import {
   syncPackageCalendar,
 } from "./adminBookingController.js";
 import { recordVendorMilestoneDue } from "../services/vendorPayoutService.js";
+import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import {
   contextFromDeal,
   notifyVendor,
@@ -304,9 +305,10 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
   if (carry.pricing) Object.assign(pricing, carry.pricing);
 
   const booking = new Booking({
-    bookingId: generateISTId("EVT"),
+    bookingId: generateISTId("EVTY"),
     vendorId: vendorRef,
     packageId: String(pkg._id),
+    packageGroupId: packageGroupIdOf(pkg),
     customerId: customer?.id ?? null,
     customer: {
       name: input.customer.name.trim(),
@@ -322,16 +324,7 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
     endTime: input.endTime,
     eventTiming: input.eventTiming || undefined,
     alternateCoordinator: input.alternateCoordinator || undefined,
-    packageSnapshot: {
-      name: pkg.step1_eventAndCrew?.packageName || "Untitled Package",
-      price: getEffectivePackagePrice(pkg),
-      image: packageCoverImage(pkg),
-      vendorType: pkg.vendorType || null,
-      variantType: pkg.variantType || "Premium",
-      gstRatePercent: pkg.step3_policiesAndCharges?.gstRatePercent ?? null,
-      gstInclusive: pkg.step3_policiesAndCharges?.gstInclusive ?? false,
-      deliverables: snapshotDeliverables(pkg),
-    },
+    packageSnapshot: buildPackageSnapshot(pkg),
     paymentType: input.paymentType,
     status,
     respondByAt: new Date(now.getTime() + RESPONSE_WINDOW_MS),
@@ -404,6 +397,7 @@ const afterAdminBookingCreated = async (booking, { notificationType } = {}) => {
         booking,
         milestoneTitle: milestone.title,
         grossAmount: milestone.amount,
+        extraChargeId: milestone.extraChargeId ?? null,
       });
     } catch (error) {
       warnings.push(`payout record for "${milestone.title}" not created (${error.message})`);
@@ -495,6 +489,7 @@ export const acknowledgeBooking = async (req, res) => {
     resolveVendorActions(booking.vendorId, booking.bookingId, BOOKING_RESPONSE_TYPES);
     const failures = await syncPackageCalendar(before, booking);
     notifyVendor("booking.confirmedByEventory", contextFromDeal(booking));
+    customerWhatsApp.bookingStatusChanged(booking);
     return respond(res, booking, warningOf(failures));
   } catch (error) {
     return serverError(res, "acknowledge booking", error);
@@ -684,6 +679,12 @@ export const respondToRequests = async (req, res) => {
     }
     if (pricing.taxLabel !== undefined) booking.pricing.taxLabel = pricing.taxLabel?.trim() || "GST";
     booking.pricing.updatedAt = now;
+    // additionalCharges includes the approved event-day extra charges — see
+    // adminBookingController.updateBooking.
+    const approvedExtras = approvedChargesAmount(booking);
+    if ((booking.pricing.additionalCharges || 0) < approvedExtras - 0.005) {
+      return fail(res, 400, `pricing.additionalCharges can't go below ${approvedExtras}, the approved extra charges it includes.`);
+    }
 
     // Every request now has an answer from Eventory — anything left Pending
     // is one the admin didn't touch.
@@ -835,6 +836,18 @@ export const reassignBooking = async (req, res) => {
     if (["Completed"].includes(old.status)) {
       return fail(res, 400, "A completed booking cannot be reassigned.");
     }
+    // Event-day extra charges are the old vendor's and don't move with the
+    // booking: settle them (approve and collect, or remove) first.
+    const unsettled = (old.extraCharges || []).filter(
+      (c) =>
+        EXTRA_CHARGE_OPEN_STATUSES.includes(c.status) ||
+        (c.status === "Approved" && old.paymentMilestones.some((m) => String(m._id) === String(c.milestoneId) && m.status !== "Received"))
+    );
+    if (unsettled.length) {
+      return fail(res, 409, `${unsettled.length} extra charge(s) on this booking are unsettled. Remove or collect them before reassigning.`, {
+        code: "CHARGES_OPEN",
+      });
+    }
     const { newVendorId, newPackageId, reason, keepDecisions, allowConflict } = req.body;
 
     const receivedMilestones = old.paymentMilestones.filter((m) => m.status === "Received");
@@ -977,6 +990,12 @@ export const completeBooking = async (req, res) => {
       const pending = pendingRequestCount(booking);
       if (pending > 0) {
         return fail(res, 409, `${pending} request(s) still pending.`, { code: "REQUESTS_PENDING" });
+      }
+      const openCharges = (booking.extraCharges || []).filter((c) => EXTRA_CHARGE_OPEN_STATUSES.includes(c.status));
+      if (openCharges.length) {
+        return fail(res, 409, `${openCharges.length} extra charge(s) still pending or on hold. Approve or remove them first.`, {
+          code: "CHARGES_OPEN",
+        });
       }
       if (!isFullyPaid(booking)) {
         return fail(res, 409, "Not every payment milestone is received.", {

@@ -7,6 +7,8 @@ import {
   resolveVendorActions,
   timeLabel,
 } from "./vendorNotificationService.js";
+import { customerWhatsAppJobs } from "./customerWhatsAppScheduler.js";
+import { autoCompleteCheck, chaseFrom } from "../utils/finalBill.js";
 
 /**
  * Time-based vendor reminders: nothing happens at the moment they are due,
@@ -92,8 +94,14 @@ async function responseClosing(now) {
 }
 
 // ── #19 Payment overdue ──────────────────────────────────────────────────
+// An event-day instalment or extra charge is collected with the final bill,
+// so it isn't overdue until the day after the event (utils/finalBill.js).
 const overdueMilestones = (booking, now) =>
-  (booking.paymentMilestones || []).filter((m) => m.status !== "Received" && m.dueDate && m.dueDate < now);
+  (booking.paymentMilestones || []).filter((m) => {
+    if (m.status === "Received" || !m.dueDate) return false;
+    const from = chaseFrom(booking, m);
+    return from && from < now;
+  });
 
 async function paymentsOverdue(now) {
   const bookings = await Booking.find({
@@ -108,7 +116,7 @@ async function paymentsOverdue(now) {
   for (const booking of bookings) {
     for (const milestone of overdueMilestones(booking, now)) {
       const round = Math.min(
-        Math.floor((now - milestone.dueDate) / PAYMENT_REMINDER_EVERY),
+        Math.floor((now - chaseFrom(booking, milestone)) / PAYMENT_REMINDER_EVERY),
         PAYMENT_REMINDER_MAX - 1
       );
       const sentNow = await remind("payments.overdue", booking, {
@@ -188,7 +196,53 @@ async function requestsPending(now) {
   return sent;
 }
 
-const JOBS = { responseClosing, paymentsOverdue, setupReminders, requestsPending };
+// ── Auto-complete (final bill, PM 2026-12-05) ──────────────────────────────
+// A Confirmed booking whose event is over becomes Completed by itself once
+// it's fully paid, its teardown is done and nothing is open — or 48 h after
+// the event if the vendor never marked teardown (utils/finalBill.js). The
+// vendor app's own "Complete" and the admin's still work as before.
+// BOOKING_AUTO_COMPLETE=off turns this job off.
+const AUTO_COMPLETE_LOOKBACK = 30 * DAY;
+
+async function autoCompleteBookings(now) {
+  if (String(process.env.BOOKING_AUTO_COMPLETE).toLowerCase() === "off") return 0;
+  const candidates = await Booking.find({
+    status: "Confirmed",
+    eventDate: { $gte: new Date(now.getTime() - AUTO_COMPLETE_LOOKBACK), $lte: now },
+  })
+    .select("_id")
+    .lean();
+
+  let completed = 0;
+  for (const { _id } of candidates) {
+    // The full document: saving runs the lifecycle and vendor-stats hooks.
+    const booking = await Booking.findById(_id);
+    if (!booking) continue;
+    const check = autoCompleteCheck(booking, now);
+    if (check.blocked) continue;
+    booking.status = "Completed";
+    booking.completedAt = booking.completedAt || now;
+    const stamp = now.toISOString().slice(0, 16).replace("T", " ");
+    const line = `[Eventory ${stamp}] Completed automatically: fully paid and ${
+      check.teardownFallback ? "48 hours after the event (teardown was never marked)" : "teardown done"
+    }, nothing open.`;
+    booking.notes = booking.notes ? `${booking.notes}\n${line}` : line;
+    try {
+      await booking.save();
+    } catch (error) {
+      // Changed meanwhile (a payment, a charge): the next pass decides again.
+      console.warn(`[scheduler] auto-complete ${booking.bookingId} skipped:`, error.message);
+      continue;
+    }
+    await resolveVendorActions(String(booking.vendorId), booking.bookingId);
+    completed++;
+  }
+  return completed;
+}
+
+// Customer WhatsApp jobs ride the same loop (customerWhatsAppScheduler.js);
+// each is a no-op while WHATSAPP_NOTIFICATIONS_ENABLED is off.
+const JOBS = { responseClosing, paymentsOverdue, setupReminders, requestsPending, autoCompleteBookings, ...customerWhatsAppJobs };
 
 let running = false;
 

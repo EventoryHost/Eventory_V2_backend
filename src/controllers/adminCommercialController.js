@@ -13,6 +13,7 @@ import {
   NEGOTIATION_MODES,
   MONETIZATION_MODELS,
   SEASON_BUCKETS,
+  EDITABLE_PACKAGE_COMMERCIAL_KEYS,
 } from "../models/schemas/commercialSchemas.js";
 import { RULES_V1 } from "../services/commercial/rules.v1.js";
 import { getActiveRules, clearRuleCache, serializeRules, reviveRules } from "../services/commercial/ruleSetService.js";
@@ -261,6 +262,37 @@ export const getPackageCommercial = async (req, res) => {
 };
 
 /**
+ * POST /api/admin/commercial/packages/:packageId/preview
+ * Body: commercial values as the editor currently holds them (unsaved).
+ * Runs the package review on the stored package with those values laid on
+ * top and returns the result with its diagnosis. Writes nothing — it lets
+ * the editor show "will pass / still blocked" before the EM saves.
+ */
+export const previewPackageCommercial = async (req, res) => {
+  try {
+    const pkg = await findPackage(req.params.packageId);
+    if (!pkg) return res.status(404).json({ success: false, message: "Package not found" });
+
+    const draft = Object.fromEntries(
+      Object.entries(req.body || {}).filter(([k]) => EDITABLE_PACKAGE_COMMERCIAL_KEYS.includes(k)),
+    );
+    const evaluation = await evaluatePackage({ ...pkg, commercial: { ...(pkg.commercial || {}), ...draft } });
+    res.status(200).json({
+      success: true,
+      outcome: evaluation.outcome,
+      reasonCodes: evaluation.reasonCodes,
+      warnings: evaluation.warnings ?? [],
+      diagnosis: evaluation.diagnosis,
+      modes: evaluation.modes,
+      bestCasePrices: evaluation.snapshot?.bestCasePrices ?? null,
+      vendorId: evaluation.vendorId,
+    });
+  } catch (error) {
+    fail(res, error, "Failed to preview package commercials");
+  }
+};
+
+/**
  * PUT /api/admin/commercial/packages/:packageId
  * Body: any of PACKAGE_FIELDS, plus { applyToGroup?: true, by? }.
  * applyToGroup copies the group-level fields (criticality, modes,
@@ -286,13 +318,16 @@ export const updatePackageCommercial = async (req, res) => {
         Object.entries(set).filter(([k]) => GROUP_FIELDS.includes(k.replace("commercial.", "")))
       );
       if (Object.keys(groupSet).length) {
-        await Package.updateMany({ ...buildGroupFilter(pkg.packageGroupId), _id: { $ne: pkg._id } }, { $set: groupSet });
+        // buildGroupFilter is async — un-awaited, the spread produced {} and
+        // this wrote the group fields to EVERY package in the collection.
+        const groupFilter = await buildGroupFilter(pkg.packageGroupId);
+        await Package.updateMany({ $and: [groupFilter, { _id: { $ne: pkg._id } }] }, { $set: groupSet });
       }
     }
 
     let review = null;
     if (["Approved", "Live"].includes(pkg.packageStatus)) {
-      const groupFilter = pkg.packageGroupId ? buildGroupFilter(pkg.packageGroupId) : { _id: pkg._id };
+      const groupFilter = pkg.packageGroupId ? await buildGroupFilter(pkg.packageGroupId) : { _id: pkg._id };
       review = await reviewGroupCommercials(groupFilter, { by: req.body?.by ?? null });
     }
 
@@ -306,7 +341,7 @@ export const updatePackageCommercial = async (req, res) => {
 /** POST /api/admin/commercial/packages/group/:packageGroupId/review — re-run publication review. */
 export const reviewPackageGroup = async (req, res) => {
   try {
-    const results = await reviewGroupCommercials(buildGroupFilter(req.params.packageGroupId), { by: req.body?.by ?? null });
+    const results = await reviewGroupCommercials(await buildGroupFilter(req.params.packageGroupId), { by: req.body?.by ?? null });
     res.status(200).json({ success: true, data: results });
   } catch (error) {
     fail(res, error, "Failed to run commercial review");

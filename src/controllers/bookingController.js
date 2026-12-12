@@ -1,4 +1,6 @@
+import mongoose from "mongoose";
 import Booking, {
+  EXTRA_CHARGE_OPEN_STATUSES,
   PRE_ACCEPTANCE_STATUSES,
   TERMINAL_STATUSES,
   eventDayStarted,
@@ -8,12 +10,13 @@ import Package from "../models/Package.js";
 import Vendor from "../models/Vendor.js";
 import CalendarBlock from "../models/CalendarBlock.js";
 import { generateISTId } from "../utils/idGenerator.js";
-import { snapshotDeliverables } from "../utils/packageDeliverables.js";
-import { packageCoverImage } from "../utils/packageCoverImage.js";
-import { getEffectivePackagePrice } from "../utils/packagePrice.js";
+import { buildPackageSnapshot, packageGroupIdOf } from "../utils/packageSnapshot.js";
+import { isSameVendor } from "../services/packageVariantService.js";
 import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
+import { applyCustomAddOns } from "../utils/customAddOns.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
 import { resolveVendorActions } from "../services/vendorNotificationService.js";
+import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import { BOOKING_RESPONSE_TYPES } from "../constants/vendorNotificationTypes.js";
 import {
   applyPricingBreakdown,
@@ -97,6 +100,7 @@ export const detectConflict = async (vendorId, eventDate, excludeBookingId = nul
  * Sync package availability to "Booked" for the event date.
  */
 export const syncPackageBooked = async (packageId, eventDate) => {
+  if (!mongoose.isValidObjectId(packageId)) return;
   const pkg = await Package.findById(packageId);
   if (!pkg) return;
 
@@ -248,13 +252,17 @@ export const createBooking = async (req, res) => {
 
     const pkg = await Package.findById(req.body.packageId);
     if (!pkg) return notFound(res, "Package not found");
+    if (!(await isSameVendor(pkg.vendorId, vendorId))) {
+      return res.status(400).json({ status: "FAILED", message: "That package belongs to a different vendor" });
+    }
 
     const conflictDetected = await detectConflict(vendorId, req.body.eventDate);
 
     const booking = new Booking({
-      bookingId: generateISTId("EVT"),
+      bookingId: generateISTId("EVTY"),
       vendorId,
       packageId: pkg._id,
+      packageGroupId: packageGroupIdOf(pkg),
       customer: {
         name: req.body.customer.name.trim(),
         phone: req.body.customer.phone || null,
@@ -272,20 +280,7 @@ export const createBooking = async (req, res) => {
       mapLink: req.body.mapLink || null,
       startTime: req.body.startTime,
       endTime: req.body.endTime,
-      packageSnapshot: {
-        name: pkg.step1_eventAndCrew?.packageName || "Untitled Package",
-        // getEffectivePackagePrice, not a plain read — see that util's
-        // comment: packagePricing.price is never set for Caterer/Decorator
-        // packages, which would otherwise snapshot a manually-created
-        // booking's price as ₹0.
-        price: getEffectivePackagePrice(pkg),
-        image: packageCoverImage(pkg),
-        vendorType: pkg.vendorType || null,
-        variantType: pkg.variantType || "Premium",
-        gstRatePercent: pkg.step3_policiesAndCharges?.gstRatePercent ?? null,
-        gstInclusive: pkg.step3_policiesAndCharges?.gstInclusive ?? false,
-        deliverables: snapshotDeliverables(pkg),
-      },
+      packageSnapshot: buildPackageSnapshot(pkg),
       paymentType: req.body.paymentType,
       status: "NewBooking",
       // The vendor typed this booking in, so there is nothing unread in it.
@@ -436,6 +431,7 @@ export const acceptBooking = async (req, res) => {
     booking.confirmedAt = booking.confirmedAt || new Date();
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId, BOOKING_RESPONSE_TYPES);
+    customerWhatsApp.bookingStatusChanged(booking);
 
     await syncPackageBooked(booking.packageId, booking.eventDate);
 
@@ -470,6 +466,7 @@ export const declineBooking = async (req, res) => {
     booking.declineReason = req.body?.reason?.trim() || null;
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId);
+    customerWhatsApp.bookingStatusChanged(booking);
 
     return res.status(200).json({
       status: "SUCCESS",
@@ -504,6 +501,7 @@ export const cancelBooking = async (req, res) => {
     booking.cancellationReason = req.body?.reason?.trim() || null;
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId);
+    customerWhatsApp.bookingCancelled(booking);
 
     // Unconditional as of 2026-09-25 — this used to be gated on
     // `previousStatus === "Confirmed"`, on the assumption that only an
@@ -606,7 +604,7 @@ const PRICING_FIELDS = [
 /**
  * @desc    Apply the vendor's edits to a booking
  * @route   PUT /api/bookings/:bookingId
- * @body    { changeRequests?: [{ id, status?, qty?, vendorNote? }], customizeRequests?: [{ id, status?, vendorNote? }], pricing?, paymentMilestones?: [{ id?, title, amount, ... }], calendarNote? }
+ * @body    { changeRequests?: [{ id, status?, qty?, vendorNote? }], customizeRequests?: [{ id, status?, vendorNote? }], pricing?, paymentMilestones?: [{ id?, title, amount, ... }], calendarNote?, customAddOns?: [{ id?, name, price?, quantity?, category?, details?, ... }] }
  *
  * Everything the vendor changes on the details screen is saved in one call, so
  * a half-applied edit is not reachable: decisions and the price they were
@@ -634,6 +632,7 @@ export const updateBooking = async (req, res) => {
       paymentMilestones,
       calendarNote,
       confirm,
+      customAddOns,
     } = req.body;
 
     // `confirm` is kept for older clients, but the vendor can only confirm a
@@ -649,12 +648,18 @@ export const updateBooking = async (req, res) => {
     // Did this save change what the customer is being offered? Only then is
     // it a new proposal round (see proposalVersion below).
     let proposalChanged = false;
+    // For the customer's WhatsApp update: did any request decision move, and
+    // which requests were turned down in this save.
+    let requestsChanged = false;
+    const newlyRejected = [];
 
     const applyDecision = (request, decision) => {
       if (decision.status !== undefined && decision.status !== request.status) {
         request.status = decision.status;
         request.respondedAt = new Date();
         proposalChanged = true;
+        requestsChanged = true;
+        if (request.status === "Rejected") newlyRejected.push(request);
       }
       // A note only explains a rejection; it goes with the decision.
       const note =
@@ -677,6 +682,7 @@ export const updateBooking = async (req, res) => {
         if (decision.qty !== undefined && decision.qty !== request.qty) {
           request.qty = decision.qty;
           proposalChanged = true;
+          requestsChanged = true;
         }
         applyDecision(request, decision);
       }
@@ -695,6 +701,24 @@ export const updateBooking = async (req, res) => {
         }
         applyDecision(request, decision);
       }
+    }
+
+    if (Array.isArray(customAddOns) && applyCustomAddOns(booking, customAddOns)) {
+      proposalChanged = true;
+    }
+
+    // Extra charges reach the customer one at a time, for their approval
+    // (POST /api/bookings/:bookingId/extra-charges): the vendor can no
+    // longer move the cumulative figure directly. Unchanged values (a client
+    // echoing the pricing back) are fine.
+    if (
+      pricing?.additionalCharges !== undefined &&
+      Math.round((Number(pricing.additionalCharges) || 0) * 100) !==
+        Math.round((booking.pricing?.additionalCharges || 0) * 100)
+    ) {
+      return invalid(res, [
+        "additionalCharges can't be edited directly. Raise each extra charge with POST /api/bookings/:bookingId/extra-charges so the customer can approve it.",
+      ]);
     }
 
     // Read before the plan or the price moves — see unattributedReceived and
@@ -730,14 +754,24 @@ export const updateBooking = async (req, res) => {
       // payment with nothing to credit.
       const unpaidById = new Map(
         booking.paymentMilestones
-          .filter((m) => m.status !== "Received")
+          .filter((m) => m.status !== "Received" && !m.extraChargeId)
           .map((m) => [String(m._id), m])
       );
+      // An approved extra charge's unpaid milestone belongs to the charge:
+      // it stays exactly as it is, and the copy a client sends back (by id,
+      // or by title — the vendor app sends no ids) is ignored.
+      const chargeMilestones = booking.paymentMilestones.filter(
+        (m) => m.status !== "Received" && m.extraChargeId
+      );
+      const chargeIds = new Set(chargeMilestones.map((m) => String(m._id)));
+      const chargeTitles = new Set(chargeMilestones.map((m) => m.title.trim().toLowerCase()));
 
       booking.paymentMilestones = [
         ...received.map((m) => m.toObject()),
+        ...chargeMilestones.map((m) => m.toObject()),
         ...paymentMilestones
           .filter((m) => !receivedTitles.includes(m.title.trim().toLowerCase()))
+          .filter((m) => !(m.id && chargeIds.has(String(m.id))) && !chargeTitles.has(m.title.trim().toLowerCase()))
           .map((m) => {
             const previous = m.id ? unpaidById.get(String(m.id)) : null;
             return {
@@ -846,6 +880,12 @@ export const updateBooking = async (req, res) => {
       "booking.changesRequested",
       "booking.customisationRequested",
     ]);
+    // One message per save: confirming says so; otherwise turned-down
+    // requests, a new payment plan on its own, or a changed proposal to review.
+    if (confirm) customerWhatsApp.bookingStatusChanged(booking);
+    else if (newlyRejected.length) customerWhatsApp.customisationRejected(booking, newlyRejected);
+    else if (Array.isArray(paymentMilestones) && !requestsChanged) customerWhatsApp.paymentScheduleUpdated(booking);
+    else if (proposalChanged) customerWhatsApp.bookingModificationRequested(booking);
 
     if (confirm) await syncPackageBooked(booking.packageId, booking.eventDate);
 
@@ -884,6 +924,14 @@ export const completeBooking = async (req, res) => {
         status: "FAILED",
         code: "REQUESTS_PENDING",
         message: `Answer the customer's requests before completing the booking (${pending} still pending).`,
+      });
+    }
+    const openCharges = (booking.extraCharges || []).filter((c) => EXTRA_CHARGE_OPEN_STATUSES.includes(c.status));
+    if (openCharges.length) {
+      return res.status(409).json({
+        status: "FAILED",
+        code: "CHARGES_OPEN",
+        message: `The customer hasn't settled ${openCharges.length === 1 ? "an extra charge" : `${openCharges.length} extra charges`} yet. Withdraw ${openCharges.length === 1 ? "it" : "them"} or wait for the customer and Eventory.`,
       });
     }
     if (!isFullyPaid(booking)) {
@@ -997,11 +1045,21 @@ export const updatePaymentMilestones = async (req, res) => {
     );
     const receivedIds = new Set(received.map((m) => String(m._id)));
     const receivedTitles = new Set(received.map((m) => m.title.toLowerCase()));
+    // An approved extra charge's unpaid milestone isn't part of the split:
+    // it keeps its exact amount, and a copy sent back is ignored.
+    const chargeMilestones = booking.paymentMilestones.filter(
+      (m) => m.status !== "Received" && m.extraChargeId
+    );
+    const chargeIds = new Set(chargeMilestones.map((m) => String(m._id)));
+    const chargeTitles = new Set(chargeMilestones.map((m) => m.title.trim().toLowerCase()));
+    const chargeUnpaid = chargeMilestones.reduce((sum, m) => sum + (m.amount || 0), 0);
 
     const pending = req.body.milestones.filter(
       (m) =>
         !receivedIds.has(String(m.id)) &&
-        !receivedTitles.has(m.title.trim().toLowerCase())
+        !receivedTitles.has(m.title.trim().toLowerCase()) &&
+        !chargeIds.has(String(m.id)) &&
+        !chargeTitles.has(m.title.trim().toLowerCase())
     );
     if (!pending.length) {
       return invalid(res, [
@@ -1033,7 +1091,7 @@ export const updatePaymentMilestones = async (req, res) => {
     const receivedAmount = received.reduce((sum, m) => sum + (m.amount || 0), 0);
     const outstanding = Math.max(
       0,
-      Math.round((booking.totalAmount || 0) + extra - receivedAmount - unattributed)
+      Math.round((booking.totalAmount || 0) + extra - receivedAmount - unattributed - chargeUnpaid)
     );
     const amounts = pending.map((m) =>
       Math.round((outstanding * m.percentage) / pendingShare)
@@ -1046,6 +1104,7 @@ export const updatePaymentMilestones = async (req, res) => {
     );
     booking.paymentMilestones = [
       ...received.map((m) => m.toObject()),
+      ...chargeMilestones.map((m) => m.toObject()),
       ...pending.map((m, i) => {
         const previous = existing.get(String(m.id));
         return {
@@ -1063,6 +1122,7 @@ export const updatePaymentMilestones = async (req, res) => {
     booking.proposalVersion = (booking.proposalVersion || 0) + 1;
     booking.proposalSentAt = new Date();
     await booking.save();
+    customerWhatsApp.paymentScheduleUpdated(booking);
 
     return res.status(200).json({
       status: "SUCCESS",

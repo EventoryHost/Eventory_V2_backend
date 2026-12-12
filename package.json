@@ -8,7 +8,15 @@
     "dev": "nodemon server.js",
     "sync-env:dev": "gh secret set V2_DEV_ENV < .env",
     "sync-env:prod": "gh secret set V2_PROD_ENV < .env.prod",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "test:variants": "node --test test/package-variants.test.mjs",
+    "migrate:package-groups": "node migrate_package_groups.mjs",
+    "test:whatsapp": "node --test \"test/whatsapp/*.test.mjs\"",
+    "test:event-groups": "node --test --test-timeout=240000 test/event-group-payments.test.mjs",
+    "test:extra-charges": "node --test --test-timeout=240000 test/extra-charges.test.mjs",
+    "test:route-auth": "node --test --test-timeout=240000 test/route-auth.test.mjs",
+    "test:final-bill": "node --test --test-timeout=240000 test/final-bill.test.mjs test/whatsapp/final-bill.test.mjs",
+    "test:payouts": "node --test --test-timeout=240000 test/extra-charge-payout.test.mjs"
   },
   "keywords": [],
   "author": "",

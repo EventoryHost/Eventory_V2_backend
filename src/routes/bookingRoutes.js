@@ -24,6 +24,16 @@ import {
   removeGroundContact,
   updateDayRequest,
 } from "../controllers/eventDayController.js";
+import { raiseVendorCharge, withdrawVendorCharge } from "../controllers/extraChargeController.js";
+import { requireVendor, ownerOfBooking, ownerOfVendorParam } from "../middlewares/vendorAuth.js";
+
+// The vendor's token, and that it's their booking / their own id. Follows
+// VENDOR_AUTH_MODE (report by default: logged, not refused). The vendor app
+// sends the token on every call; the web dashboard does too from 2026-12-05.
+const ownsBooking = requireVendor(ownerOfBooking);
+const ownsVendorId = requireVendor(ownerOfVendorParam);
+import { validateRequest } from "../middlewares/validateRequest.js";
+import { raiseExtraChargeSchema, withdrawExtraChargeSchema } from "../validators/extraChargeValidators.js";
 
 /**
  * @swagger
@@ -538,7 +548,7 @@ import {
  *       500:
  *         description: Server error
  */
-router.post("/vendor/:vendorId", createBooking);
+router.post("/vendor/:vendorId", ownsVendorId, createBooking);
 
 /**
  * @swagger
@@ -594,7 +604,7 @@ router.post("/vendor/:vendorId", createBooking);
  *       500:
  *         description: Server error
  */
-router.get("/vendor/:vendorId", getVendorBookings);
+router.get("/vendor/:vendorId", ownsVendorId, getVendorBookings);
 
 /**
  * @swagger
@@ -620,7 +630,7 @@ router.get("/vendor/:vendorId", getVendorBookings);
  *       500:
  *         description: Server error
  */
-router.get("/:bookingId", getBookingById);
+router.get("/:bookingId", ownsBooking, getBookingById);
 
 // ============================================================
 //  STATUS TRANSITIONS
@@ -652,7 +662,7 @@ router.get("/:bookingId", getBookingById);
  *       500:
  *         description: Server error
  */
-router.put("/:bookingId/accept", acceptBooking);
+router.put("/:bookingId/accept", ownsBooking, acceptBooking);
 
 /**
  * @swagger
@@ -688,7 +698,7 @@ router.put("/:bookingId/accept", acceptBooking);
  *       500:
  *         description: Server error
  */
-router.put("/:bookingId/decline", declineBooking);
+router.put("/:bookingId/decline", ownsBooking, declineBooking);
 
 /**
  * @swagger
@@ -728,7 +738,7 @@ router.put("/:bookingId/decline", declineBooking);
  *       500:
  *         description: Server error
  */
-router.put("/:bookingId/cancel", cancelBooking);
+router.put("/:bookingId/cancel", ownsBooking, cancelBooking);
 
 // ============================================================
 //  PACKAGE CHANGE REQUESTS
@@ -792,7 +802,7 @@ router.put("/:bookingId/cancel", cancelBooking);
  *       500:
  *         description: Server error
  */
-router.post("/:bookingId/change-requests", requestPackageChanges);
+router.post("/:bookingId/change-requests", ownsBooking, requestPackageChanges);
 
 /**
  * @swagger
@@ -897,6 +907,38 @@ router.post("/:bookingId/change-requests", requestPackageChanges);
  *                       enum: [Pending, PaymentDue]
  *               calendarNote:
  *                 type: string
+ *               customAddOns:
+ *                 type: array
+ *                 description: |
+ *                   The full list of add-ons the vendor added to this booking.
+ *                   Replaces the stored list; send an entry's id to keep it.
+ *                   Prices are not added to the total here — the vendor carries
+ *                   them on pricing.addonsAdded in the same request.
+ *                 items:
+ *                   type: object
+ *                   required: [name]
+ *                   properties:
+ *                     id:
+ *                       type: string
+ *                     name:
+ *                       type: string
+ *                     addOnType:
+ *                       type: string
+ *                     category:
+ *                       type: string
+ *                     subCategory:
+ *                       type: string
+ *                     price:
+ *                       type: number
+ *                     billingUnit:
+ *                       type: string
+ *                     quantity:
+ *                       type: integer
+ *                     image:
+ *                       type: string
+ *                     details:
+ *                       type: object
+ *                       description: The add-on as the vendor's package add-on form produced it.
  *               confirm:
  *                 type: boolean
  *                 description: |
@@ -916,7 +958,7 @@ router.post("/:bookingId/change-requests", requestPackageChanges);
  *       500:
  *         description: Server error
  */
-router.put("/:bookingId", updateBooking);
+router.put("/:bookingId", ownsBooking, updateBooking);
 
 /**
  * @swagger
@@ -969,7 +1011,7 @@ router.put("/:bookingId", updateBooking);
  *       500:
  *         description: Server error
  */
-router.put("/:bookingId/payment-milestones", updatePaymentMilestones);
+router.put("/:bookingId/payment-milestones", ownsBooking, updatePaymentMilestones);
 
 /**
  * @swagger
@@ -991,7 +1033,7 @@ router.put("/:bookingId/payment-milestones", updatePaymentMilestones);
  *       200: { description: Booking marked as seen }
  *       404: { description: Booking not found }
  */
-router.put("/:bookingId/seen", markBookingSeen);
+router.put("/:bookingId/seen", ownsBooking, markBookingSeen);
 
 /**
  * @swagger
@@ -1015,7 +1057,7 @@ router.put("/:bookingId/seen", markBookingSeen);
  *       404: { description: Booking not found }
  *       409: { description: Final payment not yet received }
  */
-router.put("/:bookingId/complete", completeBooking);
+router.put("/:bookingId/complete", ownsBooking, completeBooking);
 
 /**
  * @swagger
@@ -1049,7 +1091,7 @@ router.put("/:bookingId/complete", completeBooking);
  *       404: { description: Booking not found }
  *       409: { description: Booking not confirmed/completed, or the issue window has closed }
  */
-router.post("/:bookingId/issues", raiseVendorBookingIssue);
+router.post("/:bookingId/issues", ownsBooking, raiseVendorBookingIssue);
 
 // ============================================================
 //  EVENT DAY
@@ -1078,7 +1120,7 @@ router.post("/:bookingId/issues", raiseVendorBookingIssue);
  *       404: { description: Booking not found }
  *       409: { description: Not the event day, or already checked in }
  */
-router.post("/:bookingId/event-day/check-in", checkIn);
+router.post("/:bookingId/event-day/check-in", ownsBooking, checkIn);
 
 /**
  * @swagger
@@ -1113,7 +1155,7 @@ router.post("/:bookingId/event-day/check-in", checkIn);
  *       404: { description: Booking not found }
  *       409: { description: Not checked in }
  */
-router.post("/:bookingId/event-day/setup", completeSetup);
+router.post("/:bookingId/event-day/setup", ownsBooking, completeSetup);
 
 /**
  * @swagger
@@ -1136,7 +1178,7 @@ router.post("/:bookingId/event-day/setup", completeSetup);
  *       404: { description: Booking not found }
  *       409: { description: Not checked in, or already fully paid }
  */
-router.post("/:bookingId/event-day/payment-request", requestPayment);
+router.post("/:bookingId/event-day/payment-request", ownsBooking, requestPayment);
 
 /**
  * @swagger
@@ -1156,7 +1198,7 @@ router.post("/:bookingId/event-day/payment-request", requestPayment);
  *       404: { description: Booking not found }
  *       409: { description: Not checked in }
  */
-router.post("/:bookingId/event-day/payment-defer", deferPayment);
+router.post("/:bookingId/event-day/payment-defer", ownsBooking, deferPayment);
 
 /**
  * @swagger
@@ -1179,7 +1221,7 @@ router.post("/:bookingId/event-day/payment-defer", deferPayment);
  *       404: { description: Booking not found }
  *       409: { description: Not checked in, setup not done, or the event hasn't started }
  */
-router.post("/:bookingId/event-day/teardown", completeTeardown);
+router.post("/:bookingId/event-day/teardown", ownsBooking, completeTeardown);
 
 /**
  * @swagger
@@ -1228,8 +1270,8 @@ router.post("/:bookingId/event-day/teardown", completeTeardown);
  *       400: { description: Booking is not Confirmed }
  *       404: { description: Booking not found }
  */
-router.put("/:bookingId/event-day/ground-contact", setGroundContact);
-router.delete("/:bookingId/event-day/ground-contact", removeGroundContact);
+router.put("/:bookingId/event-day/ground-contact", ownsBooking, setGroundContact);
+router.delete("/:bookingId/event-day/ground-contact", ownsBooking, removeGroundContact);
 
 /**
  * @swagger
@@ -1266,6 +1308,147 @@ router.delete("/:bookingId/event-day/ground-contact", removeGroundContact);
  *       400: { description: Validation failed, or booking is not Confirmed }
  *       404: { description: Booking or day request not found }
  */
-router.post("/:bookingId/event-day/day-requests/:requestId/update", updateDayRequest);
+router.post("/:bookingId/event-day/day-requests/:requestId/update", ownsBooking, updateDayRequest);
+
+/**
+ * @swagger
+ * components:
+ *   schemas:
+ *     ExtraCharge:
+ *       type: object
+ *       description: >
+ *         Something the customer asked for at the venue that the package
+ *         doesn't cover. Not payable until approved. Approving it adds
+ *         `amount` to pricing.additionalCharges, `total` to totalAmount, and
+ *         a Pending payment milestone of exactly `total` (its
+ *         `extraChargeId` is this charge's _id, its title "Extra: <title>").
+ *       properties:
+ *         _id: { type: string }
+ *         title: { type: string, example: "Extra balloon photo wall" }
+ *         reason: { type: string, nullable: true, example: "You asked for a balloon wall near the stage for photos." }
+ *         proofPhotos: { type: array, items: { type: string, format: uri } }
+ *         amount: { type: number, description: "The vendor's price before GST", example: 2400 }
+ *         taxRatePct: { type: number, example: 18 }
+ *         taxIncluded: { type: boolean, description: "The package's GST is inclusive, so no GST is added" }
+ *         tax: { type: number, example: 432 }
+ *         total: { type: number, description: "What the customer approves and pays (amount + tax)", example: 2832 }
+ *         status: { type: string, enum: [Pending, Approved, OnHold, Removed, Withdrawn] }
+ *         raisedBy: { $ref: '#/components/schemas/ExtraChargeActor' }
+ *         raisedAt: { type: string, format: date-time }
+ *         decidedBy: { $ref: '#/components/schemas/ExtraChargeActor' }
+ *         decidedAt: { type: string, format: date-time, nullable: true }
+ *         decisionNote: { type: string, nullable: true }
+ *         holdTicket: { type: string, nullable: true, description: "The customer's help ticket while OnHold" }
+ *         heldAt: { type: string, format: date-time, nullable: true }
+ *         milestoneId: { type: string, nullable: true, description: "The milestone collecting it, once Approved" }
+ *         history:
+ *           type: array
+ *           items:
+ *             type: object
+ *             properties:
+ *               at: { type: string, format: date-time }
+ *               action: { type: string, enum: [raised, approved, held, removed, withdrawn, paid, repriced] }
+ *               by: { $ref: '#/components/schemas/ExtraChargeActor' }
+ *               from: { type: string, nullable: true }
+ *               to: { type: string, nullable: true }
+ *               note: { type: string, nullable: true }
+ *     ExtraChargeActor:
+ *       type: object
+ *       nullable: true
+ *       properties:
+ *         kind: { type: string, enum: [Vendor, Customer, Admin] }
+ *         id: { type: string, nullable: true }
+ *         name: { type: string, nullable: true }
+ */
+
+/**
+ * @swagger
+ * /api/bookings/{bookingId}/extra-charges:
+ *   post:
+ *     summary: Raise an event-day extra charge for the customer to approve
+ *     description: >
+ *       Requires the vendor's token (Authorization: Bearer), always — and the
+ *       booking must be the vendor's. Confirmed bookings only, from the start
+ *       of the event's IST day until 48 hours after the event ends. `amount`
+ *       is BEFORE GST: the server adds GST at the booking's rate exactly as
+ *       the pricing breakdown does (nothing is added when the package's GST
+ *       is inclusive). The charge starts Pending and changes nothing about
+ *       the booking's money until the customer approves it.
+ *     tags: [Bookings]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: bookingId
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [title, amount]
+ *             properties:
+ *               title: { type: string, minLength: 2, maxLength: 80 }
+ *               reason: { type: string, maxLength: 500 }
+ *               amount: { type: number, minimum: 0.01, maximum: 500000, description: "Before GST, at most two decimals" }
+ *               proofPhotos: { type: array, maxItems: 5, items: { type: string, format: uri, description: "https URL, uploaded first" } }
+ *     responses:
+ *       201:
+ *         description: Raised. `charge` is the new charge; `booking` the updated booking.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 status: { type: string, example: SUCCESS }
+ *                 charge: { $ref: '#/components/schemas/ExtraCharge' }
+ *                 booking: { type: object }
+ *       400: { description: Validation failed, or the booking isn't Confirmed }
+ *       401: { description: No or invalid vendor token }
+ *       403: { description: Another vendor's booking }
+ *       404: { description: Booking not found }
+ *       409: { description: "Outside the window (code CHARGE_WINDOW), or the booking already has 20 charges" }
+ */
+router.post(
+  "/:bookingId/extra-charges",
+  requireVendor(ownerOfBooking, { alwaysEnforce: true }),
+  validateRequest(raiseExtraChargeSchema),
+  raiseVendorCharge
+);
+
+/**
+ * @swagger
+ * /api/bookings/{bookingId}/extra-charges/{chargeId}:
+ *   delete:
+ *     summary: Withdraw an extra charge the customer hasn't approved yet
+ *     description: >
+ *       Pending or OnHold charges only. An approved charge can only be
+ *       removed by Eventory. Requires the vendor's token, always.
+ *     tags: [Bookings]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: path, name: bookingId, required: true, schema: { type: string } }
+ *       - { in: path, name: chargeId, required: true, schema: { type: string } }
+ *     requestBody:
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               note: { type: string, maxLength: 500 }
+ *     responses:
+ *       200: { description: Withdrawn }
+ *       401: { description: No or invalid vendor token }
+ *       403: { description: Another vendor's booking }
+ *       404: { description: Booking or charge not found }
+ *       409: { description: "Already approved/removed/withdrawn (code CHARGE_NOT_OPEN), or it changed meanwhile (CHARGE_CHANGED)" }
+ */
+router.delete(
+  "/:bookingId/extra-charges/:chargeId",
+  requireVendor(ownerOfBooking, { alwaysEnforce: true }),
+  validateRequest(withdrawExtraChargeSchema),
+  withdrawVendorCharge
+);
 
 export default router;

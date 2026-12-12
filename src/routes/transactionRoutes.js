@@ -21,34 +21,39 @@ import {
  * @swagger
  * components:
  *   schemas:
- *     Transaction:
+ *     EarningsPayment:
  *       type: object
  *       properties:
- *         _id:
- *           type: string
- *         transactionId:
- *           type: string
- *           description: "Human-readable ID, e.g. TXN20260615..."
- *         vendorId:
- *           type: string
  *         bookingId:
  *           type: string
+ *           description: "Booking _id"
+ *         bookingRef:
+ *           type: string
+ *           description: "Human-readable booking id"
  *         customerName:
  *           type: string
  *         eventDate:
  *           type: string
- *           format: date
- *         milestoneTitle:
+ *           format: date-time
+ *         milestoneId:
  *           type: string
- *           example: "Token"
+ *         title:
+ *           type: string
+ *           example: "Full payment"
  *         amount:
  *           type: number
  *         status:
  *           type: string
- *           enum: [Received, Pending, PaymentDue]
+ *           enum: [Pending, PaymentDue]
+ *           description: "Upcoming payments only"
+ *         dueDate:
+ *           type: string
+ *           format: date-time
+ *           description: "Upcoming payments only; the event date when the milestone has none"
  *         receivedDate:
  *           type: string
  *           format: date-time
+ *           description: "Received payments only"
  */
 
 // ============================================================
@@ -61,11 +66,14 @@ import {
  *   get:
  *     summary: Get vendor earnings overview
  *     description: |
- *       Returns total revenue, percentage change vs previous period,
- *       available to accept, due amount, payout expected date, and
- *       linked bank details.
+ *       Built from the vendor's bookings: every payment milestone marked
+ *       Received counts as revenue on its receivedDate.
  *
- *       Supported periods: `1W` (1 week), `1M` (1 month), `6M` (6 months), `1Y` (1 year).
+ *       Windows are IST-day aligned. `1W` is the last 7 days (7 daily bars),
+ *       `1M` the last 30 days (5 bars of 6 days), `6M` and `1Y` the last 6 and
+ *       12 calendar months including the current one (one bar per month).
+ *       `percentageChange` compares with the window of the same shape just
+ *       before it, and is null when that window had no revenue.
  *     tags: [Transactions]
  *     parameters:
  *       - in: path
@@ -79,7 +87,6 @@ import {
  *           type: string
  *           enum: [1W, 1M, 6M, 1Y]
  *           default: "1M"
- *         description: "Time period filter"
  *     responses:
  *       200:
  *         description: Earnings overview
@@ -93,33 +100,51 @@ import {
  *                   example: SUCCESS
  *                 period:
  *                   type: string
+ *                 from:
+ *                   type: string
+ *                   format: date-time
+ *                 to:
+ *                   type: string
+ *                   format: date-time
+ *                 hasEarnings:
+ *                   type: boolean
+ *                   description: "Whether the vendor has ever received a payment or has one coming"
  *                 totalRevenue:
  *                   type: number
- *                   example: 285400
+ *                 previousRevenue:
+ *                   type: number
  *                 percentageChange:
  *                   type: number
- *                   description: "% change vs previous period. Null if no previous data."
- *                   example: 12
+ *                   nullable: true
  *                 availableToAccept:
  *                   type: number
- *                   example: 92500
+ *                   description: "Total of booking requests still waiting for the vendor to accept"
  *                 dueAmount:
  *                   type: number
- *                   example: 12500
- *                 payoutExpectedDate:
- *                   type: string
- *                   example: "2026-04-25"
- *                 bankDetails:
- *                   type: object
- *                   properties:
- *                     accountNumber:
- *                       type: string
- *                     ifscCode:
- *                       type: string
- *                     bankName:
- *                       type: string
- *                     branchName:
- *                       type: string
+ *                   description: "Unpaid milestones on accepted bookings"
+ *                 chart:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       start:
+ *                         type: string
+ *                         format: date-time
+ *                       end:
+ *                         type: string
+ *                         format: date-time
+ *                       amount:
+ *                         type: number
+ *                 received:
+ *                   type: array
+ *                   description: "Payments received in the window, newest first"
+ *                   items:
+ *                     $ref: '#/components/schemas/EarningsPayment'
+ *                 upcoming:
+ *                   type: array
+ *                   description: "Unpaid milestones on accepted bookings, soonest due first"
+ *                   items:
+ *                     $ref: '#/components/schemas/EarningsPayment'
  *       404:
  *         description: Vendor not found
  *       500:
@@ -131,10 +156,8 @@ router.get("/vendor/:vendorId/earnings", getEarningsOverview);
  * @swagger
  * /api/transactions/vendor/{vendorId}/analytics:
  *   get:
- *     summary: Get earnings analytics (bar chart data)
- *     description: |
- *       Returns revenue aggregated by day of week for the bar chart.
- *       Each data point includes the day name, total amount, and transaction count.
+ *     summary: Get earnings chart data
+ *     description: The `chart` buckets of the earnings overview for the same period.
  *     tags: [Transactions]
  *     parameters:
  *       - in: path
@@ -150,28 +173,7 @@ router.get("/vendor/:vendorId/earnings", getEarningsOverview);
  *           default: "1M"
  *     responses:
  *       200:
- *         description: Analytics data
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 status:
- *                   type: string
- *                 period:
- *                   type: string
- *                 chartData:
- *                   type: array
- *                   items:
- *                     type: object
- *                     properties:
- *                       day:
- *                         type: string
- *                         example: "Mon"
- *                       totalAmount:
- *                         type: number
- *                       count:
- *                         type: number
+ *         description: Chart buckets
  *       404:
  *         description: Vendor not found
  *       500:
@@ -187,11 +189,8 @@ router.get("/vendor/:vendorId/analytics", getEarningsAnalytics);
  * @swagger
  * /api/transactions/vendor/{vendorId}/upcoming:
  *   get:
- *     summary: Get upcoming transactions
- *     description: |
- *       Returns a paginated list combining:
- *       - Upcoming payment milestones from active bookings (Pending/PaymentDue)
- *       - Recent received transactions
+ *     summary: Get upcoming payments
+ *     description: Unpaid milestones on the vendor's accepted bookings, soonest due first.
  *     tags: [Transactions]
  *     parameters:
  *       - in: path
@@ -211,7 +210,7 @@ router.get("/vendor/:vendorId/analytics", getEarningsAnalytics);
  *           default: 20
  *     responses:
  *       200:
- *         description: Upcoming transactions
+ *         description: Upcoming payments
  *       404:
  *         description: Vendor not found
  *       500:

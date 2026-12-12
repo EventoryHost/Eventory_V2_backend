@@ -298,9 +298,23 @@ export const goLiveGroup = async (groupFilter, { by } = {}) => {
 export const pauseGroup = async (groupFilter, { by } = {}) =>
   transition(groupFilter, "Paused", { by });
 
-/** @desc Vendor puts a paused package back on the marketplace. */
-export const resumeGroup = async (groupFilter, { by } = {}) =>
-  transition(groupFilter, "Resumed", { by });
+/** @desc Vendor puts a paused package back on the marketplace. Requires prior approval. */
+export const resumeGroup = async (groupFilter, { by } = {}) => {
+  const paused = await Package.find({ ...groupFilter, packageStatus: "Paused" })
+    .select("reviewHistory")
+    .lean();
+  const unapproved = paused.filter(
+    (p) => !(p.reviewHistory || []).some((e) => e?.event === "Approved")
+  );
+  if (unapproved.length > 0) {
+    throw new ReviewTransitionError(
+      "Only approved packages can go live. Please submit this package for EM approval first.",
+      409
+    );
+  }
+  await assertGroupCanGoLive(groupFilter, { by });
+  return transition(groupFilter, "Resumed", { by });
+};
 
 /** @desc Convenience wrapper for callers holding a packageGroupId string. */
 export const resolveGroup = (packageGroupId) => buildGroupFilter(packageGroupId);

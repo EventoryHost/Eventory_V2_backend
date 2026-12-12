@@ -5,6 +5,7 @@ import { round2 } from "../utils/money.js";
 import { applyPricingBreakdown } from "../utils/pricingBreakdown.js";
 import { recordVendorMilestoneDue } from "./vendorPayoutService.js";
 import { contextFromDeal, notifyVendor } from "./vendorNotificationService.js";
+import customerWhatsApp from "./customerWhatsAppEvents.js";
 import { sendMetaPurchaseEvent } from "./metaCapiService.js";
 
 /**
@@ -23,7 +24,7 @@ import { sendMetaPurchaseEvent } from "./metaCapiService.js";
  * controller's confirm-free endpoint for the "(or no-upfront flow)" case
  * this step's own title calls out.
  *
- * "generateId.js" prefix note: bookingId uses generateISTId("EVT") —
+ * "generateId.js" prefix note: bookingId uses generateISTId("EVTY") —
  * REUSING the vendor-side bookingController.js's own convention
  * (src/utils/idGenerator.js) rather than inventing a new prefix, since
  * Booking.bookingId is a shared field vendor code also reads/matches on
@@ -158,9 +159,14 @@ export async function createBookingsFromCheckoutSession(session, payment, option
     const milestones = mapMilestonesToBookingSchema(quoteLine.milestones || [], tokenAmountForLine, payment.paidAt || new Date(), assumeFullyPaid);
 
     const booking = new Booking({
-      bookingId: generateISTId("EVT"),
+      bookingId: generateISTId("EVTY"),
       vendorId: line.vendorId,
       packageId: line.packageId,
+      // Frozen on the checkout line when it was built (customerCheckoutController
+      // buildLine) — the logical package this variant belongs to.
+      packageGroupId: line.packageGroupId ? String(line.packageGroupId) : String(line.packageId),
+      // One checkout = one customer event: every line's booking shares it.
+      eventGroupId: String(session._id),
       customerId: session.customerId, // REAL customerId, direct — no phone-matching auto-link needed, this step's own wording
       customer: {
         name: session.contactDetails?.name || "Customer",
@@ -247,7 +253,7 @@ export async function createBookingsFromCheckoutSession(session, payment, option
       // Customer convenience fee for THIS line, frozen from the locked
       // quote — this is a real amount the customer was charged, so it's
       // persisted (not re-derived on read) the same way totalAmount/
-      // paymentMilestones are. See convenienceFeeService.js. `null` when
+      // paymentMilestones are. See cartPricingService.js. `null` when
       // the quote couldn't compute one (no event date at checkout, etc.).
       convenienceFee: quoteLine.convenienceFee ?? null,
       convenienceFeeBreakdown: quoteLine.convenienceFeeBreakdown ?? null,
@@ -309,6 +315,8 @@ export async function createBookingsFromCheckoutSession(session, payment, option
 
     notifyNewBooking(booking);
     notifyIfDoubleBooked(booking);
+    customerWhatsApp.bookingRequested(booking);
+    if (booking.customizeRequests?.length) customerWhatsApp.customisationReceived(booking, booking.customizeRequests);
 
     createdBookingIds.push(booking._id);
     purchaseValue += round2((booking.totalAmount || 0) + (booking.convenienceFee || 0));

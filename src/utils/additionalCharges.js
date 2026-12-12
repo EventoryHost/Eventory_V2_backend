@@ -36,7 +36,8 @@ export const additionalChargesDelta = (booking, previous) => {
 };
 
 /**
- * Add `delta` to the final unpaid milestone: the last one not yet Received,
+ * Add `delta` to the final unpaid milestone: the last one not yet Received
+ * (never one collecting an event-day extra charge),
  * preferring one titled like the app's "Final Payment" / "Last Pay". A
  * reduction larger than that milestone carries back to the earlier unpaid
  * ones. With every milestone already Received, an increase becomes a new
@@ -49,7 +50,9 @@ export const additionalChargesDelta = (booking, previous) => {
 export const mergeAdditionalChargesIntoFinal = (booking, delta, label) => {
   if (!delta || !booking.paymentMilestones?.length) return false;
 
-  const open = booking.paymentMilestones.filter((m) => m.status !== "Received");
+  // A milestone collecting an approved event-day extra charge belongs to
+  // that charge (Booking.extraCharges) and keeps its exact amount.
+  const open = booking.paymentMilestones.filter((m) => m.status !== "Received" && !m.extraChargeId);
   if (open.length) {
     const finalIdx = open.reduce((idx, m, i) => (FINAL_TITLE.test(m.title || "") ? i : idx), open.length - 1);
     // The final milestone first, then the other unpaid ones latest-first.
@@ -66,7 +69,8 @@ export const mergeAdditionalChargesIntoFinal = (booking, delta, label) => {
     return true;
   }
 
-  // Everything is paid. A reduction would be a refund, which is not handled here.
+  // Everything is paid (bar any extra charges' own milestones). A reduction
+  // would be a refund, which is not handled here.
   if (delta < 0) return false;
   booking.paymentMilestones.push({
     title: (label || "").trim() || DEFAULT_ADDITIONAL_CHARGES_LABEL,

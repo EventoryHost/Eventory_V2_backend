@@ -8,6 +8,7 @@ import {
   seedRules,
   getPackageCommercial,
   updatePackageCommercial,
+  previewPackageCommercial,
   reviewPackageGroup,
   getVendorCommercial,
   updateVendorCommercial,
@@ -39,6 +40,7 @@ router.get("/analytics", getCommercialAnalytics);
 // Package commercial review
 router.post("/packages/group/:packageGroupId/review", reviewPackageGroup);
 router.get("/packages/:packageId", getPackageCommercial);
+router.post("/packages/:packageId/preview", previewPackageCommercial);
 router.put("/packages/:packageId", updatePackageCommercial);
 
 // Vendor demand / tier / trial

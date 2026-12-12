@@ -3,8 +3,9 @@ import { generateISTId } from "../utils/idGenerator.js";
 import { normalizePhone } from "../utils/phone.js";
 import { registerBookingCounterHooks } from "../services/commercial/bookingCounters.js";
 import {
-  CHANGE_REQUEST_STATUSES,
   ChangeRequestSchema,
+  CustomAddOnSchema,
+  CustomizeRequestSchema,
   PackageSnapshotSchema,
   PaymentMilestoneSchema,
   PricingSchema,
@@ -89,6 +90,28 @@ export const istDayRange = (eventDate) => {
   const start = new Date(Date.UTC(y, m, d) - IST_OFFSET_MS);
   const pad = (n) => String(n).padStart(2, "0");
   return { start, end: new Date(start.getTime() + DAY_MS), key: `${y}-${pad(m + 1)}-${pad(d)}` };
+};
+
+/**
+ * Mongo filter for every booking in `booking`'s event group, always scoped
+ * to that booking's customer. Bookings from one checkout share eventGroupId;
+ * a booking without one (made outside checkout) groups with the customer's
+ * other group-less bookings of the same event type on the same IST day —
+ * the rule the customer pages used before eventGroupId existed.
+ */
+export const eventGroupFilter = (booking) => {
+  // Without an owner there is nothing safe to group by: customerId null
+  // would match every other walk-in booking in the system.
+  if (!booking.customerId) return { _id: booking._id };
+  const scope = { customerId: booking.customerId };
+  if (booking.eventGroupId) return { ...scope, eventGroupId: booking.eventGroupId };
+  const day = istDayRange(booking.eventDate);
+  return {
+    ...scope,
+    eventGroupId: null,
+    eventType: booking.eventType ?? null,
+    ...(day ? { eventDate: { $gte: day.start, $lt: day.end } } : { _id: booking._id }),
+  };
 };
 
 // "HH:MM" -> minutes past midnight, or null when absent/unparseable.
@@ -219,6 +242,89 @@ const IssueSchema = new mongoose.Schema(
   { _id: true }
 );
 
+// ─── Event-day extra charges ────────────────────────────────
+// Something the customer asked for at the venue that the package doesn't
+// cover ("a second flower arch"). The vendor (or Eventory on their behalf)
+// raises it with a reason and proof; it is NOT payable until the customer
+// approves it — or Eventory records an in-person approval, with a note.
+// Approving adds it to pricing.additionalCharges and to the payment plan as
+// its own milestone (milestoneId), so the totals keep adding up. See
+// services/extraChargeService.js for every transition.
+//
+//   Pending   — raised, waiting for the customer. Blocks the payment that
+//               settles the package (the final payment) until answered.
+//   Approved  — part of the total; collected by its milestone.
+//   OnHold    — the customer asked about it (a help ticket, holdTicket).
+//               Never payable; Eventory approves or removes it.
+//   Removed   — Eventory took it off. Never payable.
+//   Withdrawn — the vendor took it back before it was approved.
+export const EXTRA_CHARGE_STATUSES = ["Pending", "Approved", "OnHold", "Removed", "Withdrawn"];
+export const EXTRA_CHARGE_OPEN_STATUSES = ["Pending", "OnHold"];
+export const MAX_EXTRA_CHARGES = 20;
+export const MAX_EXTRA_CHARGE_PHOTOS = 5;
+// A vendor can raise charges from the start of the event's IST day until
+// this long after the event ends (the same 48 hours as post-event issues).
+export const EXTRA_CHARGE_WINDOW_HOURS = ISSUE_WINDOW_HOURS;
+
+const ChargeActorSchema = new mongoose.Schema(
+  {
+    kind: { type: String, enum: ["Vendor", "Customer", "Admin"], required: true },
+    // Who, for the audit trail: a vendor/customer id, or the admin's name.
+    id: { type: String, default: null },
+    name: { type: String, default: null, trim: true, maxlength: 120 },
+  },
+  { _id: false }
+);
+
+// One line of a charge's audit trail. Append-only.
+const ExtraChargeEventSchema = new mongoose.Schema(
+  {
+    at: { type: Date, default: Date.now },
+    action: {
+      type: String,
+      enum: ["raised", "approved", "held", "removed", "withdrawn", "paid", "repriced"],
+      required: true,
+    },
+    by: { type: ChargeActorSchema, required: true },
+    from: { type: String, default: null },
+    to: { type: String, default: null },
+    note: { type: String, default: null, trim: true, maxlength: 1000 },
+  },
+  { _id: false }
+);
+
+const ExtraChargeSchema = new mongoose.Schema(
+  {
+    title: { type: String, required: true, trim: true, maxlength: 80 },
+    reason: { type: String, default: null, trim: true, maxlength: 500 },
+    proofPhotos: { type: [String], default: [] },
+    // The vendor's price before GST; tax is added at the booking's rate
+    // (pricing.taxRatePct) exactly as the pricing breakdown adds it, and
+    // total is what the customer approves and pays (amount + tax).
+    amount: { type: Number, required: true, min: 0.01 },
+    taxRatePct: { type: Number, default: 0 },
+    // The package's GST is inclusive: the amount already includes it.
+    taxIncluded: { type: Boolean, default: false },
+    tax: { type: Number, default: 0 },
+    total: { type: Number, required: true },
+    status: { type: String, enum: EXTRA_CHARGE_STATUSES, default: "Pending" },
+    raisedBy: { type: ChargeActorSchema, required: true },
+    raisedAt: { type: Date, default: Date.now },
+    // Approved / Removed / Withdrawn: who and when.
+    decidedBy: { type: ChargeActorSchema, default: null },
+    decidedAt: { type: Date, default: null },
+    // Admin approvals ("approved in person") and removals carry a note.
+    decisionNote: { type: String, default: null, trim: true, maxlength: 1000 },
+    // OnHold: the customer's help ticket about it.
+    holdTicket: { type: String, default: null },
+    heldAt: { type: Date, default: null },
+    // Approved: the payment milestone that collects it.
+    milestoneId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    history: { type: [ExtraChargeEventSchema], default: [] },
+  },
+  { _id: true }
+);
+
 // Statuses that actually OCCUPY the vendor's slot for their event date.
 //
 // Changed 2026-09-25: a slot is reserved ONLY once the vendor has accepted.
@@ -253,60 +359,6 @@ export const slotOccupyingFilter = () => ({
     { status: "InDiscussion", confirmedAt: { $ne: null } },
   ],
 });
-
-// PDP "Customize items" workshop requests — added 2026-08-27 per the
-// frontend team's exact request (their suggested shape, used verbatim).
-// DELIBERATELY SEPARATE from ChangeRequestSchema/changeRequests above,
-// which already covers a similar-in-spirit "customer requests an item
-// change, vendor decides" concept but a different shape (changeType Add/
-// Remove only, no "change" type; category/item free text, no setupId;
-// no colour/type/volume). Confirmed with the user before adding this
-// rather than trying to force the frontend's shape into changeRequests or
-// guessing how the two should reconcile — flagged here as a likely future
-// duplication worth resolving with whoever owns changeRequests, not
-// silently merged. See CartItem.js's CustomizeRequestSchema for the
-// customer-side origin of this same shape (Cart -> CheckoutSession line ->
-// here, unchanged at each hop). Accept-and-store only, same as upstream —
-// no validation against the package's actual item catalog.
-const CustomizeRequestSchema = new mongoose.Schema(
-  {
-    setupId: { type: String, required: true },
-    itemId: { type: String, required: true },
-    requestType: { type: String, enum: ["change", "add", "remove"], required: true },
-    label: { type: String, required: true, trim: true },
-    quantity: { type: Number, default: null, min: 0 },
-    type: { type: String, default: null, trim: true },
-    colours: { type: [String], default: [] },
-    volume: { type: String, default: null, trim: true },
-    // Added 2026-09-22 with `_id: true` below, so the vendor can decide each
-    // request individually from the booking details screen. Reuses
-    // CHANGE_REQUEST_STATUSES rather than minting a parallel enum — the
-    // decision a vendor makes here is the same` Pending/Accepted/Rejected
-    // decision changeRequests already carries, even though the two request
-    // shapes stay separate (see this schema's own comment above).
-    status: {
-      type: String,
-      enum: CHANGE_REQUEST_STATUSES,
-      default: "Pending",
-    },
-    // When the vendor last decided this request — stamped by updateBooking,
-    // same as ChangeRequestSchema's own respondedAt.
-    respondedAt: { type: Date, default: null },
-    // When the customer sent it. Requests carried from checkout predate the
-    // field; ones sent later from "Still needs changes" on Review Proposal
-    // carry it, so the vendor can tell a follow-up round apart.
-    requestedAt: { type: Date, default: null },
-    // The vendor's optional reason when rejecting — see ChangeRequestSchema.
-    vendorNote: { type: String, default: null, trim: true, maxlength: 500 },
-  },
-  // `_id: true` — was false until 2026-09-22. The vendor's accept/decline
-  // addresses one request by id, so ids must be STABLE: Mongoose mints a
-  // fresh _id every time it hydrates a subdocument that has none stored, so
-  // an id read in a GET would not match the one a later PUT resolves
-  // against. scripts/backfill-customize-request-ids.mjs persists ids on
-  // every already-stored booking; run it before relying on this.
-  { _id: true }
-);
 
 // Which of an item's OWN vendor-offered colours the customer picked — see
 // CartItem.js's ColourPreferenceSchema for the full context (added
@@ -377,7 +429,7 @@ const BookingSchema = new mongoose.Schema(
       type: String,
       unique: true,
       required: true,
-      default: () => generateISTId("EVT"),
+      default: () => generateISTId("EVTY"),
       index: true,
     },
     vendorId: {
@@ -386,10 +438,20 @@ const BookingSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    // The booked VARIANT's own document _id (each variant is its own Package
+    // document). Kept as the field name every client already reads.
     packageId: {
       type: String,
       ref: "Package",
       required: true,
+    },
+    // The logical package (Package.packageGroupId) the booked variant belongs
+    // to, frozen at booking time — so history can still be grouped by package
+    // after the variant is renamed, deactivated or deleted. Null on bookings
+    // made before 2026-11; migrate_package_groups.mjs backfills them.
+    packageGroupId: {
+      type: String,
+      default: null,
     },
 
     // Reference to the logged-in customer account this booking belongs to.
@@ -406,6 +468,17 @@ const BookingSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+
+    // The customer's EVENT this booking belongs to: every booking created
+    // from one checkout shares that CheckoutSession's _id here. The customer
+    // Booking Details page shows the whole group as one event (each event
+    // type/slot its own section), and the combined event payment
+    // (POST /api/customer/payments/event-milestones) only pays milestones
+    // inside one group. null for bookings made outside checkout (vendor
+    // walk-ins, enquiries, admin) — those fall back to "same customer, same
+    // event type, same IST day" (see eventGroupFilter below). Older checkout
+    // bookings are backfilled by migrate_booking_event_groups.mjs.
+    eventGroupId: { type: String, default: null, index: true },
 
     // Customer info (embedded) — this is the point-in-time snapshot of who
     // booked (same intent as packageSnapshot below): it is NOT kept in sync
@@ -586,6 +659,10 @@ const BookingSchema = new mongoose.Schema(
     // entirely until now.
     selectedAddOns: { type: [SelectedAddOnSchema], default: [] },
 
+    // Add-ons the vendor added to this booking from the booking details
+    // screen (step 2 of "Make Your Proposal") — see CustomAddOnSchema.
+    customAddOns: { type: [CustomAddOnSchema], default: [] },
+
     // The choose-N picks actually selected on this booking's line at
     // checkout, carried through cart -> checkout line -> here — see
     // SelectedItemSchema's own comment above for why this was missing
@@ -636,9 +713,9 @@ const BookingSchema = new mongoose.Schema(
     // Customer convenience fee (platform fee, NOT a vendor charge) frozen
     // from the checkout quote at booking-creation time — added 2026-09-10.
     // A real amount the customer paid, so it's stored, not recomputed on
-    // read (the vendor's own attributes / the fee tables could change
-    // later). null when the quote couldn't produce one. See
-    // src/services/convenienceFeeService.js for the calculation.
+    // read (the vendor's own attributes / the commercial rules could change
+    // later). null when the quote couldn't produce one. Calculated by the
+    // Commercial Engine (src/services/commercial/).
     convenienceFee: { type: Number, default: null },
     convenienceFeeBreakdown: { type: mongoose.Schema.Types.Mixed, default: null },
 
@@ -673,6 +750,8 @@ const BookingSchema = new mongoose.Schema(
     groundStaff: { type: GroundStaffSchema, default: null },
     // Changes the customer asks for on the event day — see DayRequestSchema.
     dayRequests: { type: [DayRequestSchema], default: [] },
+    // Event-day extra charges — see ExtraChargeSchema.
+    extraCharges: { type: [ExtraChargeSchema], default: [] },
 
     // Vendor-private note from the "Calendar Note" section
     calendarNote: {
@@ -733,11 +812,15 @@ BookingSchema.pre("save", function stampLifecycle() {
 
 // Compound indexes
 BookingSchema.index({ vendorId: 1, status: 1 });
+// Per-variant booking counts (PDP "Most booked", popular packages).
+BookingSchema.index({ packageId: 1, status: 1 });
 BookingSchema.index({ vendorId: 1, eventDate: 1 });
 // Supports the customer-facing "my bookings" dashboard (active/past/cancelled
 // tabs, sorted/filtered by status or event date) once that endpoint exists.
 BookingSchema.index({ customerId: 1, status: 1 });
 BookingSchema.index({ customerId: 1, eventDate: 1 });
+// The admin queue of charges waiting on someone (Pending / OnHold).
+BookingSchema.index({ "extraCharges.status": 1 }, { sparse: true });
 // Resolves a ground-contact link (GET /api/ground/:code). Partial so the
 // many bookings without a ground contact don't collide on a missing code.
 BookingSchema.index(

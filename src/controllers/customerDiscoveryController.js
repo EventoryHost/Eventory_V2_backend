@@ -11,30 +11,44 @@ import { serviceAreaRegexClauses } from "../utils/serviceAreas.js";
 import { findServiceArea, isKnownServiceArea } from "../data/serviceLocalities.js";
 import { round2 } from "../utils/money.js";
 import { resolveVendorForPackage } from "../utils/resolveVendor.js";
-import { buildGroupFilter } from "../utils/packageGroupFilter.js";
+import { buildGroupFilter, normalizeGroupId } from "../utils/packageGroup.js";
+import { groupAnchor, isSameVendor, loadGroupVariants } from "../services/packageVariantService.js";
 import { getPackageBasePrice } from "../utils/packagePrice.js";
-import { previewPackagePricing } from "../services/commercial/commercialService.js";
+import { computeQuoteForLines } from "../services/cartPricingService.js";
+import { pickPackagesByEventType } from "../utils/eventTypeRanking.js";
 import { getLiveEventCategories } from "../utils/liveEventCategoriesCache.js";
 import { VISIBLE_VENDOR_FILTER, hiddenVendorKeys, visibleVendorIdClause } from "../utils/customerVisibility.js";
 
 /**
- * PDP fee preview. Same `{ configured, fee, reason }` shape the old
- * convenienceFeeService returned, so the frontend keeps working; `fee` is
- * the Eventory Service Fee incl. GST, `displayPrice` the merchandised total.
+ * PDP service-fee preview for one package on one date. Priced by the SAME
+ * function as the cart quote, as a one-line cart: `extras` is the add-ons
+ * the customer has picked, because the fee depends on the line total.
+ * `fee` is the Eventory Service Fee incl. GST, `displayPrice` the
+ * total the cart will show.
  */
-async function serviceFeePreview(pkg, date) {
+async function serviceFeePreview(pkg, date, extras = 0) {
   if (!date) return { configured: false, fee: null, reason: "Pick an event date to see the service fee" };
-  const preview = await previewPackagePricing(pkg, { eventDate: date });
-  const r = preview.modes[preview.defaultMode];
-  if (!r?.serviceFee) return { configured: false, fee: null, reason: "Service fee unavailable for this date" };
+  const quote = await computeQuoteForLines([
+    {
+      lineId: "preview",
+      packageId: pkg._id,
+      vendorId: pkg.vendorId?.id,
+      quantity: 1,
+      selectedAddOns: extras > 0 ? [{ price: extras, quantity: 1 }] : [],
+      eventDetails: { date },
+    },
+  ]);
+  const line = quote?.lines[0];
+  if (!line?.convenienceFeeConfigured) return { configured: false, fee: null, reason: "Service fee unavailable for this date" };
   return {
     configured: true,
-    fee: round2(r.serviceFee.taxableFee + r.serviceFee.gstOnFee),
-    taxableFee: r.serviceFee.taxableFee,
-    gstOnFee: r.serviceFee.gstOnFee,
-    displayPrice: r.customer.displayPrice,
-    bookingMode: preview.defaultMode,
-    bookable: r.status === "APPROVED",
+    fee: line.convenienceFee,
+    taxableFee: line.serviceFeeTaxable,
+    gstOnFee: line.serviceFeeGst,
+    displayPrice: quote.grandTotal,
+    tokenAmount: quote.tokenAmountTotal,
+    bookingMode: line.bookingMode,
+    bookable: line.commercialStatus === "APPROVED",
     reason: null,
   };
 }
@@ -390,6 +404,17 @@ export const browsePackages = async (req, res) => {
 // statuses that mean "this booking never went through" are excluded here.
 const EXCLUDED_FROM_POPULARITY_COUNT = ["Declined", "Cancelled"];
 
+// The fields a package card needs.
+const CARD_PACKAGE_FIELDS =
+  "vendorId vendorType variantType packageGroupId packageStatus " +
+  "step1_eventAndCrew.packageName step1_eventAndCrew.eventCategories " +
+  "step1_eventAndCrew.capacity step1_eventAndCrew.duration " +
+  "step2_productsAndPricing.included step2_productsAndPricing.setups " +
+  "step3_policiesAndCharges.packagePricing step3_policiesAndCharges.teamAndEquipment " +
+  "step3_policiesAndCharges.overallPriceOfPackage " +
+  "step3_policiesAndCharges.gstInclusive step3_policiesAndCharges.gstRatePercent " +
+  "step3_policiesAndCharges.guestTiers step4_sampleMedia.media createdAt";
+
 /**
  * @desc Landing page's "Packages Often Booked by our Customers" carousel —
  * previously fully static/hardcoded on the frontend (no backend logic
@@ -427,21 +452,11 @@ export const getPopularPackages = async (req, res) => {
       { $limit: Math.max(limit * 3, 30) },
     ]);
 
-    const PACKAGE_FIELDS =
-      "vendorId vendorType variantType packageGroupId packageStatus " +
-      "step1_eventAndCrew.packageName step1_eventAndCrew.eventCategories " +
-      "step1_eventAndCrew.capacity step1_eventAndCrew.duration " +
-      "step2_productsAndPricing.included step2_productsAndPricing.setups " +
-      "step3_policiesAndCharges.packagePricing step3_policiesAndCharges.teamAndEquipment " +
-      "step3_policiesAndCharges.overallPriceOfPackage " +
-      "step3_policiesAndCharges.gstInclusive step3_policiesAndCharges.gstRatePercent " +
-      "step3_policiesAndCharges.guestTiers step4_sampleMedia.media createdAt";
-
     const rankedIds = ranked.map((r) => r._id);
     const visibleVendor = await visibleVendorIdClause();
     const rankedPackages = rankedIds.length
       ? await Package.find({ _id: { $in: rankedIds }, packageStatus: "Live", ...visibleVendor })
-          .select(PACKAGE_FIELDS)
+          .select(CARD_PACKAGE_FIELDS)
           .lean()
       : [];
 
@@ -469,7 +484,7 @@ export const getPopularPackages = async (req, res) => {
         _id: { $nin: [...usedIds] },
         ...visibleVendor,
       })
-        .select(PACKAGE_FIELDS)
+        .select(CARD_PACKAGE_FIELDS)
         .sort({ createdAt: -1 })
         .limit(limit - packages.length)
         .lean();
@@ -487,6 +502,77 @@ export const getPopularPackages = async (req, res) => {
     return res.status(200).json({ status: "SUCCESS", count: packages.length, usingFallback, packages });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to fetch popular packages", error: error.message });
+  }
+};
+
+// Light per-variant summary carried on the PDP response, so the variant
+// picker is built from the same request as the page itself.
+const VARIANT_SUMMARY_FIELDS =
+  "vendorId vendorType variantType packageGroupId packageStatus createdAt " +
+  "step2_productsAndPricing.included step2_productsAndPricing.notIncluded " +
+  // setups: Decorator prices are derived from them (getPackageBasePrice).
+  "step2_productsAndPricing.setups " +
+  "step3_policiesAndCharges.packagePricing step3_policiesAndCharges.teamAndEquipment " +
+  "step3_policiesAndCharges.overallPriceOfPackage step3_policiesAndCharges.guestTiers " +
+  "step4_sampleMedia.media";
+
+const toVariantSummary = (variant) => {
+  normalizePackagePricing(variant);
+  const pricing = variant.step3_policiesAndCharges?.packagePricing || {};
+  return {
+    _id: variant._id,
+    packageGroupId: normalizeGroupId(variant.packageGroupId),
+    variantType: variant.variantType ?? null,
+    price: pricing.price ?? null,
+    originalPrice: pricing.originalPrice ?? null,
+    billingUnit: pricing.billingUnit ?? null,
+    included: variant.step2_productsAndPricing?.included ?? [],
+    notIncluded: variant.step2_productsAndPricing?.notIncluded ?? [],
+    image: variant.step4_sampleMedia?.media?.find((m) => m?.url && m.type !== "video")?.url ?? null,
+  };
+};
+
+/**
+ * @desc Landing carousel: two Live packages for the most-booked event type,
+ * two for the second most-booked, and so on (see utils/eventTypeRanking.js).
+ * Same package/vendor shape as getPopularPackages.
+ */
+export const getPackagesByTopEventTypes = async (req, res) => {
+  try {
+    const { limit, perType } = req.query;
+
+    const [bookingRows, livePackages] = await Promise.all([
+      Booking.aggregate([
+        { $match: { status: { $nin: EXCLUDED_FROM_POPULARITY_COUNT } } },
+        { $group: { _id: { packageId: "$packageId", eventType: "$eventType" }, count: { $sum: 1 } } },
+      ]),
+      Package.find({ packageStatus: "Live", ...(await visibleVendorIdClause()) })
+        .select("packageGroupId step1_eventAndCrew.eventCategories createdAt")
+        .lean(),
+    ]);
+
+    const ids = pickPackagesByEventType({
+      bookings: bookingRows.map((row) => ({ ...row._id, count: row.count })),
+      packages: livePackages,
+      limit,
+      perType,
+    });
+
+    const found = await Package.find({ _id: { $in: ids } }).select(CARD_PACKAGE_FIELDS).lean();
+    const byId = new Map(found.map((pkg) => [String(pkg._id), pkg]));
+    const packages = ids.map((id) => byId.get(id)).filter(Boolean);
+
+    await Promise.all(
+      packages.map(async (pkg) => {
+        pkg.vendorId = await resolveVendorForPackage(pkg.vendorId);
+      })
+    );
+    packages.forEach(normalizePackagePricing);
+    await attachVariantCounts(packages);
+
+    return res.status(200).json({ status: "SUCCESS", count: packages.length, packages });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to fetch packages by event type", error: error.message });
   }
 };
 
@@ -516,6 +602,15 @@ export const getPackageDetail = async (req, res) => {
     if (!pkg) {
       return res.status(404).json({ status: "FAILED", message: "Package not found or not currently available" });
     }
+
+    // Every Live sibling of the requested variant, same vendor only. Loaded
+    // BEFORE vendorId is replaced with the resolved vendor object below. The
+    // requested document is always the selected variant — never a default.
+    const { variants: siblingVariants } = await loadGroupVariants(pkg, {
+      extraFilter: { packageStatus: "Live", ...(await visibleVendorIdClause()) },
+      select: VARIANT_SUMMARY_FIELDS,
+    });
+
     // gstNumber added to the usual public projection ONLY to gate GST
     // below — stripped back off before this vendor object reaches the
     // response (publicFields.js deliberately excludes it from every
@@ -542,25 +637,17 @@ export const getPackageDetail = async (req, res) => {
     }
     normalizePackagePricing(pkg);
 
-    const { date, guests, time } = req.query;
+    const { date, guests, time, extras } = req.query;
     const [availability, pricingPreview, reviews] = await Promise.all([
       computeAvailability(pkg, { date, guests, time }),
       Promise.resolve(computePricingPreview(pkg, { date, guests })),
       getPdpReviewsSection(pkg),
     ]);
-    // Convenience-fee preview — added 2026-09-10. Uses the same
-    // convenienceFeeService the cart/checkout quote uses, so the PDP shows
-    // a realistic number. Needs an event date (`?date=`), so before one is
-    // picked it comes back `configured:false` with a reason. linePrice here
-    // is the pre-GST package price (base + team & equipment), matching what
-    // the cart line subtotal will be for a plain add-to-cart. The resolved
-    // pkg.vendorId already carries teamSize/bookingsPerYear/experience
-    // (PUBLIC_VENDOR_FIELDS whitelist).
-    // Commercial Engine since 2026-11 (same engine as the cart quote): the
-    // Eventory Service Fee for this package on the chosen date in its
-    // default booking mode. Customer-safe fields only — no commission,
-    // category, PCI or B2B economics leave the server.
-    pricingPreview.convenienceFee = await serviceFeePreview(pkg, date);
+    // Eventory Service Fee for this package on the chosen date in its default
+    // booking mode, priced by the same function as the cart quote (needs
+    // `?date=`). Customer-safe fields only — no commission, category, PCI or
+    // B2B economics leave the server.
+    pricingPreview.convenienceFee = await serviceFeePreview(pkg, date, extras);
 
     // Real "Events done" for the PDP's vendor card: this vendor's bookings that
     // actually reached Completed. Bookings reference the vendor by its public
@@ -573,7 +660,11 @@ export const getPackageDetail = async (req, res) => {
 
     return res.status(200).json({
       status: "SUCCESS",
+      // `package` IS the selected variant (the document the customer opened).
       package: pkg,
+      packageGroupId: normalizeGroupId(pkg.packageGroupId) ?? String(pkg._id),
+      selectedVariantId: pkg._id,
+      variants: siblingVariants.map(toVariantSummary),
       availability,
       pricingPreview,
       reviews,
@@ -905,6 +996,11 @@ export const getPackageGroupVariants = async (req, res) => {
       "step2_productsAndPricing.setups step3_policiesAndCharges.packagePricing " +
       "step3_policiesAndCharges.teamAndEquipment step3_policiesAndCharges.overallPriceOfPackage " +
       "step3_policiesAndCharges.gstInclusive step3_policiesAndCharges.gstRatePercent " +
+      // Per-variant content for the variant cards (item counts, inclusions).
+      // Without these every non-Decorator card showed 0 items.
+      "step2_productsAndPricing.included step2_productsAndPricing.notIncluded " +
+      "step2_productsAndPricing.menus step2_productsAndPricing.spaces " +
+      "step2_productsAndPricing.packageItems step2_productsAndPricing.items " +
       "step4_sampleMedia.media createdAt";
 
     // buildGroupFilter (src/utils/packageGroupFilter.js) — NOT a plain
@@ -915,14 +1011,32 @@ export const getPackageGroupVariants = async (req, res) => {
     // this endpoint was effectively 404-ing for every real package until
     // this was found and fixed while building the "Most booked" work below.
     const groupFilter = await buildGroupFilter(packageGroupId);
-    const packages = await Package.find({ ...groupFilter, packageStatus: "Live", ...(await visibleVendorIdClause()) })
+    const livePackages = await Package.find({ $and: [groupFilter, { packageStatus: "Live", ...(await visibleVendorIdClause()) }] })
       .select(PACKAGE_FIELDS)
-      .sort({ createdAt: 1 })
+      .sort({ createdAt: 1, _id: 1 })
       .lean();
+
+    // Every variant of a package belongs to one vendor. The group's founding
+    // document defines it; a sibling with another vendor is a data error and
+    // is left out rather than shown as part of this vendor's package.
+    const anchor = await groupAnchor(groupFilter);
+    const packages = [];
+    for (const pkg of livePackages) {
+      if (!anchor || (await isSameVendor(pkg.vendorId, anchor.vendorId))) packages.push(pkg);
+      else console.warn(`[getPackageGroupVariants] ${packageGroupId}: variant ${pkg._id} has a different vendor — excluded`);
+    }
 
     if (packages.length === 0) {
       return res.status(404).json({ status: "FAILED", message: "No Live variants found for this package group" });
     }
+
+    // ?variantId= echoes back which variant the caller opened, once confirmed
+    // to be a Live member of this group (null otherwise — never a default).
+    const requestedVariantId = req.query.variantId ? String(req.query.variantId) : null;
+    const selectedVariantId =
+      requestedVariantId && packages.some((p) => String(p._id) === requestedVariantId)
+        ? requestedVariantId
+        : null;
 
     await Promise.all(
       packages.map(async (pkg) => {
@@ -971,7 +1085,8 @@ export const getPackageGroupVariants = async (req, res) => {
     return res.status(200).json({
       status: "SUCCESS",
       count: packages.length,
-      packageGroupId,
+      packageGroupId: normalizeGroupId(packageGroupId),
+      selectedVariantId,
       mostBookedVariantId,
       packages,
     });
