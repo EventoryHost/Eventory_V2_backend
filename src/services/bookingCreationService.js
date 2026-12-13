@@ -171,6 +171,8 @@ export async function createBookingsFromCheckoutSession(session, payment, option
       packageGroupId: line.packageGroupId ? String(line.packageGroupId) : String(line.packageId),
       orderGroupId,
       checkoutSessionId: String(session._id),
+      // One checkout = one customer event: every line's booking shares it.
+      eventGroupId: String(session._id),
       customerId: session.customerId, // REAL customerId, direct — no phone-matching auto-link needed, this step's own wording
       customer: {
         name: session.contactDetails?.name || "Customer",

@@ -55,7 +55,7 @@ A WhatsApp failure can never fail a booking, payment, signup or profile update. 
 | 7 | `bookingCancelledByCustomer` / `bookingCancelledByVendor` (two templates) | Customer or vendor cancels | `customerBookingController` cancel, `bookingController.cancelBooking` | booking + cancellation time |
 | 8 | `paymentSuccess` | Cashfree confirms PAID (re-verified with `PGFetchOrder`) | `customerPaymentController` webhook + status-poll recheck | payment |
 | 9 | `paymentFailed` | Cashfree reports EXPIRED / TERMINATED / `PAYMENT_FAILED_WEBHOOK` | same two places | payment |
-| 10 | `paymentReminder` | Unpaid instalment due within 48 h (configurable) | scheduler | milestone + due date |
+| 10 | `paymentReminder` | Unpaid instalment due within 48 h (configurable). Also sent once per event as the **Final bill** when it opens (see [final-bill.md](../final-bill.md)) | scheduler | milestone + due date; final bill: `finalBill:<eventKey>` |
 | 11 | `refundInitiated` | Team marks the refund `started` | `adminBookingController.updateRefundStatus` | booking cancellation |
 | 12 | `refundCompleted` | Team marks the refund `completed` | `adminBookingController.updateRefundStatus` | booking cancellation |
 | 13 | `eventReminder` | The IST day before the event | scheduler | booking + event day |
@@ -64,11 +64,11 @@ A WhatsApp failure can never fail a booking, payment, signup or profile update. 
 | 16 | `customisationRejected` | Vendor's proposal turns down a request (sent instead of 5 for that round) | `bookingController.updateBooking` | booking + proposal version |
 | 17 | `proposalApproved` | Customer accepts the proposal on a not-yet-confirmed booking | `customerBookingController.acceptProposal` | booking + proposal version |
 | 18 | `paymentSchedule` | Vendor sets or changes the payment plan (sent instead of 5 when no requests were decided) | `bookingController.updatePaymentMilestones` / `updateBooking` | booking + proposal version; throttled like 5 |
-| 19 | `paymentOverdue` | Unpaid instalment reached its due date (within 3 days) | scheduler | instalment + due date |
+| 19 | `paymentOverdue` | Unpaid instalment reached its due date (within 3 days). For the final bill: once per event, from the day after the event | scheduler | instalment + due date; final bill: `finalBillOverdue:<eventKey>` |
 
 **Eligibility rules:**
 - **Payments:** a payment is never reported failed on a timeout or an uncertain status. Only Cashfree's own terminal status counts. A success is only reported after the `PGFetchOrder` re-check the code already does.
-- **Payment reminders:** only for bookings that are not Cancelled, Declined or Completed, have been confirmed by the vendor, have no refund under way and aren't fully paid. A milestone is also skipped if a PAID payment already exists for it. Overdue milestones are not reminded; the vendor-side overdue reminder already covers those.
+- **Payment reminders:** only for bookings that are not Cancelled, Declined or Completed, have been confirmed by the vendor, have no refund under way and aren't fully paid. A milestone is also skipped if a PAID payment already exists for it. Overdue milestones are not reminded; the vendor-side overdue reminder already covers those. Final-bill instalments (due on or after the event day, and extra charges) never get per-booking reminders: one message per event covers them once the bill opens.
 - **Event reminders:** only for bookings that hold their date: `Confirmed`, or reopened for changes after confirming. Cancelled, declined, completed and never-confirmed bookings are skipped. A reminder for a moved date gets a new key, so the new date is reminded too.
 - **Send window:** reminders go out only between 09:00 and 21:00 IST (`WHATSAPP_SCHEDULE_WINDOW_IST`). Messages that are still being retried expire: a day-before reminder is dropped once the event day starts, and an event-day reminder once the event ends.
 
