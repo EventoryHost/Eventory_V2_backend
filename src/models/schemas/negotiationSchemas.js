@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { PackagePolicyProfileSchema } from "./policyV2Schemas.js";
 
 /**
  * The negotiation surface shared by bookings and enquiries.
@@ -27,6 +28,7 @@ export const PackageSnapshotSchema = new mongoose.Schema(
     variantType: { type: String, immutable: true },
     gstRatePercent: { type: Number, immutable: true, default: null },
     gstInclusive: { type: Boolean, immutable: true, default: false },
+    policyProfile: { type: PackagePolicyProfileSchema, immutable: true, default: null },
     // Vendor-type-specific step-2 payload (spaces, setups, menus, items…).
     deliverables: {
       type: mongoose.Schema.Types.Mixed,

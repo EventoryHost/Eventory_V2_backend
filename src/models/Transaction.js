@@ -50,6 +50,27 @@ const TransactionSchema = new mongoose.Schema(
       enum: ["Received", "Pending", "PaymentDue"],
       default: "Received",
     },
+    // Policy V2 Ledger Discrimination: keeps Unearned Advance Recovery and
+    // S1-S4 Failure Liability strictly separate in vendor ledgers.
+    entryType: {
+      type: String,
+      enum: [
+        "MILESTONE_PAYOUT",
+        "CANCELLATION_ENTITLEMENT",
+        "ADVANCE_RECOVERY",
+        "FAILURE_LIABILITY",
+        "REPLACEMENT_CREDIT",
+      ],
+      default: "MILESTONE_PAYOUT",
+      index: true,
+    },
+    direction: {
+      type: String,
+      enum: ["CREDIT", "DEBIT"],
+      default: "CREDIT",
+    },
+    caseReferenceId: { type: String, default: null },
+    settledAgainstTransactionId: { type: String, default: null },
     receivedDate: {
       type: Date,
       default: null,

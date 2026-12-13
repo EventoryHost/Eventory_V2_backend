@@ -18,6 +18,10 @@ import {
   getPriceReviewQueue,
   getCommercialAnalytics,
   simulateEngine,
+  simulatePolicyEngine,
+  getServicePercentiles,
+  calculateDbPercentiles,
+  importPercentileCsv,
 } from "../controllers/adminCommercialController.js";
 
 const router = express.Router();
@@ -32,6 +36,10 @@ router.post("/rules/:version/activate", activateRuleSet);
 
 // Engine simulator (hand-entered inputs, optional rule override; writes nothing)
 router.post("/simulate", simulateEngine);
+router.post("/simulate-policy", simulatePolicyEngine);
+router.get("/percentiles", getServicePercentiles);
+router.post("/percentiles/calculate", calculateDbPercentiles);
+router.post("/percentiles/import-csv", importPercentileCsv);
 
 // Price-review queue and booking economics
 router.get("/review-queue", getPriceReviewQueue);

@@ -7,6 +7,8 @@ import { recordVendorMilestoneDue } from "./vendorPayoutService.js";
 import { contextFromDeal, notifyVendor } from "./vendorNotificationService.js";
 import customerWhatsApp from "./customerWhatsAppEvents.js";
 import { sendMetaPurchaseEvent } from "./metaCapiService.js";
+import { getActiveRules } from "./commercial/ruleSetService.js";
+import { initializeBookingPolicyState } from "./policy/bookingPolicyService.js";
 
 /**
  * Turns a paid CheckoutSession into real Booking documents — Phase 4 Step
@@ -129,6 +131,8 @@ export async function createBookingsFromCheckoutSession(session, payment, option
   const { assumeFullyPaid = false } = options;
   const quoteLines = session.lockedQuote?.lines || [];
   const createdBookingIds = [];
+  const activeRules = await getActiveRules();
+  const orderGroupId = session.orderGroupId || generateISTId("ORD");
   // For the server-side Meta Purchase sent after the loop: the same grandTotal sum
   // the /booking-success page reports (totalAmount + convenienceFee, per booking).
   let purchaseValue = 0;
@@ -165,6 +169,8 @@ export async function createBookingsFromCheckoutSession(session, payment, option
       // Frozen on the checkout line when it was built (customerCheckoutController
       // buildLine) — the logical package this variant belongs to.
       packageGroupId: line.packageGroupId ? String(line.packageGroupId) : String(line.packageId),
+      orderGroupId,
+      checkoutSessionId: String(session._id),
       customerId: session.customerId, // REAL customerId, direct — no phone-matching auto-link needed, this step's own wording
       customer: {
         name: session.contactDetails?.name || "Customer",
@@ -190,6 +196,7 @@ export async function createBookingsFromCheckoutSession(session, payment, option
         variantType: line.packageSnapshot?.variantType,
         gstRatePercent: quoteLine.gstRatePercent ?? null,
         gstInclusive: !!quoteLine.gstInclusive,
+        policyProfile: line.packageSnapshot?.policyProfile ?? null,
         // Full vendor-editable feature set, frozen on the CheckoutSession
         // line at buildLine/variant-switch time (customerCheckoutController.js)
         // — carried through unchanged so a vendor editing their live Package
@@ -291,6 +298,7 @@ export async function createBookingsFromCheckoutSession(session, payment, option
     // rupees).
     applyPricingBreakdown(booking);
     booking.totalAmount = quoteLine.lineTotalInclGst || 0;
+    initializeBookingPolicyState(booking, activeRules, { accepted: false });
     await booking.save();
 
     // Records what the vendor is owed for the checkout-time token payment —

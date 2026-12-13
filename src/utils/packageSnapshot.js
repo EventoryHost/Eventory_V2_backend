@@ -30,6 +30,7 @@ export const buildPackageSnapshot = (pkg) => ({
   variantType: variantLabel(pkg),
   gstRatePercent: pkg.step3_policiesAndCharges?.gstRatePercent ?? null,
   gstInclusive: pkg.step3_policiesAndCharges?.gstInclusive ?? false,
+  policyProfile: pkg.step3_policiesAndCharges?.policyProfile ?? null,
   // Variant-specific inclusions and configuration (included / notIncluded,
   // setups, menus, items, add-ons… per vendor type).
   deliverables: snapshotDeliverables(pkg),
@@ -49,6 +50,7 @@ export const buildLineSnapshot = (pkg, { withDeliverables = true } = {}) => ({
   image: packageCoverImage(pkg),
   vendorType: pkg.vendorType,
   variantType: variantLabel(pkg),
+  policyProfile: pkg.step3_policiesAndCharges?.policyProfile ?? null,
   ...(withDeliverables ? { deliverables: snapshotDeliverables(pkg) } : {}),
 });
 

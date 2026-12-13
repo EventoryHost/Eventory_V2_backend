@@ -20,10 +20,11 @@ import {
   requestVendorDeletion,
   cancelVendorDeletion,
 } from "../controllers/vendorController.js";
-import { getVendorCommercialTerms } from "../controllers/vendorCommercialController.js";
+import { getVendorCommercialTerms, getVendorPolicyRules } from "../controllers/vendorCommercialController.js";
 
 // Commission range, trial progress and per-package commission range (Commercial Engine).
 router.get("/:id/commercial-terms", ownsVendor, getVendorCommercialTerms);
+router.get("/:id/policy-rules", ownsVendor, getVendorPolicyRules);
 
 /**
  * @swagger

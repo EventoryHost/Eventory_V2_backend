@@ -39,3 +39,24 @@ export const addCustomizeRequestsSchema = z.object({
 export const addDayRequestSchema = z.object({
   text: z.string().trim().min(1).max(500),
 });
+
+export const customerLmcPreviewSchema = z.object({
+  lmcAffectedValue: z.number().min(0).max(100000000).default(0),
+  deltaServiceAmount: z.number().min(-100000000).max(100000000).optional(),
+  primitives: z
+    .object({
+      affectsServiceReadyBy: z.boolean().optional(),
+      affectsPowerOrVenueAccess: z.boolean().optional(),
+      affectsOtherLinesSameVendor: z.boolean().optional(),
+      affectsSiblingServices: z.boolean().optional(),
+      linkedSiblingServicesImpactedCount: z.number().int().min(0).max(20).optional(),
+      onCriticalPath: z.boolean().optional(),
+      requiresNewPerishablesOrSpecialistCrew: z.boolean().optional(),
+    })
+    .optional(),
+});
+
+export const customerLmcSubmitSchema = customerLmcPreviewSchema.extend({
+  summary: z.string().trim().min(1).max(500),
+  affectedLines: z.array(z.record(z.string(), z.any())).max(50).optional(),
+});

@@ -26,6 +26,12 @@ import {
   addDayRequest,
   updateDayRequest,
   updateIssue,
+  previewAdminCancellation,
+  verifyCommitmentEvent,
+  adminCreateLmc,
+  adminFulfilmentMilestone,
+  adminRecoveryOverlay,
+  assessVendorFailure,
 } from "../controllers/adminBookingOpsController.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
 import {
@@ -42,6 +48,11 @@ import {
   adminDayRequestSchema,
   adminDayRequestUpdateSchema,
   adminIssueUpdateSchema,
+  adminVerifyCommitmentSchema,
+  adminLmcSchema,
+  adminFulfilmentMilestoneSchema,
+  adminRecoveryOverlaySchema,
+  adminFailureAssessSchema,
 } from "../validators/adminBookingValidators.js";
 
 const router = express.Router();
@@ -64,6 +75,12 @@ router.put("/:bookingId/acknowledge", acknowledgeBooking);
 router.put("/:bookingId/force-accept", acknowledgeBooking); // older admin screens
 router.put("/:bookingId/decline", body(adminDeclineSchema), declineBooking);
 router.put("/:bookingId/cancel", body(adminCancelSchema), cancelBooking);
+router.post("/:bookingId/cancellation/preview", previewAdminCancellation);
+router.patch("/:bookingId/commitment-events/:commitmentEventId", body(adminVerifyCommitmentSchema), verifyCommitmentEvent);
+router.post("/:bookingId/lmc", body(adminLmcSchema), adminCreateLmc);
+router.post("/:bookingId/fulfilment/milestone", body(adminFulfilmentMilestoneSchema), adminFulfilmentMilestone);
+router.patch("/:bookingId/fulfilment/recovery", body(adminRecoveryOverlaySchema), adminRecoveryOverlay);
+router.post("/:bookingId/failure/assess", body(adminFailureAssessSchema), assessVendorFailure);
 router.post("/:bookingId/respond", body(adminRespondSchema), respondToRequests);
 router.put("/:bookingId/details", body(adminChangeDetailsSchema), changeBookingDetails);
 router.put("/:bookingId/reassign", body(adminReassignSchema), reassignBooking);

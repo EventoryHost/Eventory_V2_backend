@@ -13,6 +13,7 @@ import {
   markBookingSeen,
   raiseVendorBookingIssue,
   completeBooking,
+  submitCommitmentEvent,
 } from "../controllers/bookingController.js";
 import {
   checkIn,
@@ -23,6 +24,8 @@ import {
   setGroundContact,
   removeGroundContact,
   updateDayRequest,
+  recordMilestone,
+  flagAtRisk,
 } from "../controllers/eventDayController.js";
 
 /**
@@ -729,6 +732,7 @@ router.put("/:bookingId/decline", declineBooking);
  *         description: Server error
  */
 router.put("/:bookingId/cancel", cancelBooking);
+router.post("/:bookingId/commitment-events", submitCommitmentEvent);
 
 // ============================================================
 //  PACKAGE CHANGE REQUESTS
@@ -1299,5 +1303,7 @@ router.delete("/:bookingId/event-day/ground-contact", removeGroundContact);
  *       404: { description: Booking or day request not found }
  */
 router.post("/:bookingId/event-day/day-requests/:requestId/update", updateDayRequest);
+router.post("/:bookingId/event-day/milestone", recordMilestone);
+router.post("/:bookingId/event-day/at-risk", flagAtRisk);
 
 export default router;

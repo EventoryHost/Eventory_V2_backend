@@ -18,6 +18,15 @@ import { withPricingBreakdown } from "../utils/pricingBreakdown.js";
 import { round2 } from "../utils/money.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
 import { cancellationTerms } from "../utils/cancellationTerms.js";
+import { getActiveRules } from "../services/commercial/ruleSetService.js";
+import { evaluateLmc } from "../services/policy/lmcEngine.js";
+import {
+  previewBookingCancellation,
+  recordCancellationLedgers,
+  resolveBookingPolicyProfile,
+  getLatestAcceptedRevision,
+  createLmcRequestOnBooking,
+} from "../services/policy/bookingPolicyService.js";
 import { notifyBookingCancelled } from "../services/chatSlackNotifier.js";
 import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import {
@@ -387,59 +396,100 @@ export const cancelBooking = async (req, res) => {
     }
 
     const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
-    // The refund follows the package's cancellation template (see
-    // utils/cancellationTerms.js); online cancelling closes at 11:59 PM IST
-    // the day before the event.
-    const terms = cancellationTerms(booking, cancellationPolicy.cancellationPolicy);
-    if (!terms.canSelfCancel) {
-      return res.status(409).json({
-        status: "FAILED",
-        message: "Online cancellation has closed for this booking. Please contact your Event Manager.",
+    const usesV2Policy = Boolean(booking.acceptedRevisions?.length || booking.packageSnapshot?.policyProfile?.fmsClass);
+
+    let refundEstimate;
+    let terms;
+    let v2Cancellation = null;
+    const affectedLineIds = Array.isArray(req.body?.affectedLineIds) ? req.body.affectedLineIds : null;
+
+    if (usesV2Policy) {
+      const { result } = await previewBookingCancellation(booking, {
+        initiator: "CUSTOMER",
+        actualOwner: "CUSTOMER",
+        affectedLineIds,
       });
+      v2Cancellation = result;
+      const rev = booking.acceptedRevisions?.[booking.acceptedRevisions.length - 1];
+      const activeLines = (rev?.lines || []).filter((l) => l.active !== false);
+      const isPartialKeepActive =
+        affectedLineIds && affectedLineIds.length > 0 && affectedLineIds.length < activeLines.length;
+
+      if (isPartialKeepActive) {
+        // Remove cancelled lines into a new revision while leaving remaining scope active
+        const nextRevNum = (booking.currentRevisionNumber || 1) + 1;
+        const nextLines = activeLines.filter((l) => !affectedLineIds.includes(String(l.lineId)));
+        const nextServiceTotal = round2(nextLines.reduce((s, l) => s + (l.value || 0), 0));
+        booking.acceptedRevisions.push({
+          revisionNumber: nextRevNum,
+          source: "PARTIAL_CANCEL",
+          lines: nextLines,
+          vendorServiceTotal: nextServiceTotal,
+          baseServiceFeeSnapshot: rev.baseServiceFeeSnapshot,
+          acceptedLmcModifierCumulative: rev.acceptedLmcModifierCumulative,
+          totalAmountSnapshot: round2(nextServiceTotal + (rev.baseServiceFeeSnapshot || 0)),
+          acceptedAt: new Date(),
+          acceptedBy: "CUSTOMER",
+        });
+        booking.currentRevisionNumber = nextRevNum;
+        booking.totalAmount = nextServiceTotal;
+        await recordCancellationLedgers(booking, result, String(req.customer._id));
+        await booking.save();
+        return res.status(200).json({
+          status: "SUCCESS",
+          message: "Selected scope items cancelled; remaining booking scope stays active",
+          bookingId: booking.bookingId,
+          bookingStatus: booking.status,
+          partial: true,
+          cancellationRecord: booking.cancellationRecord,
+          refund: booking.refund,
+          v2Cancellation,
+        });
+      }
+
+      await recordCancellationLedgers(booking, result, String(req.customer._id));
+      refundEstimate = {
+        amount: result.customerSettlement.totalRefund,
+        serviceReceivable: result.customerSettlement.serviceReceivable,
+        note: "Calculated from V2 cancellation policy (F/M/S x Rebookability Zone & verified Commitment Floor).",
+      };
+    } else {
+      // Legacy pre-V2 booking fallback
+      terms = cancellationTerms(booking, cancellationPolicy.cancellationPolicy);
+      if (!terms.canSelfCancel) {
+        return res.status(409).json({
+          status: "FAILED",
+          message: "Online cancellation has closed for this booking. Please contact your Event Manager.",
+        });
+      }
+      refundEstimate = {
+        amount: terms.refund,
+        note: terms.teamDecides
+          ? "The team confirms the refund under the package's cancellation policy."
+          : "From the package's cancellation policy. Refunds are processed by the team.",
+      };
+      booking.refund = {
+        paid: terms.paid,
+        amount: terms.refund,
+        charges: terms.charges,
+        policy: terms.policy,
+        status: terms.teamDecides ? "team_review" : terms.refund > 0 ? "pending" : "none",
+      };
     }
-    const refundEstimate = {
-      amount: terms.refund,
-      note: terms.teamDecides
-        ? "The team confirms the refund under the package's cancellation policy."
-        : "From the package's cancellation policy. Refunds are processed by the team.",
-    };
-    // What's owed; the team moves the status along as they process it.
-    booking.refund = {
-      paid: terms.paid,
-      amount: terms.refund,
-      charges: terms.charges,
-      policy: terms.policy,
-      status: terms.teamDecides ? "team_review" : terms.refund > 0 ? "pending" : "none",
-    };
 
     booking.status = "Cancelled";
-    // cancelledAt/cancelledBy/cancellationReason are new fields on the
-    // rewritten Booking.js (2026-08-27 prod merge) — populated now that
-    // they exist; harmless no-ops on an older schema, genuinely useful on
-    // this one (backs the vendor-side status-transition trail/message card).
     booking.cancelledAt = new Date();
     booking.cancelledBy = "Customer";
-    // The vendor sees why on their booking screen.
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 500) : "";
     booking.cancellationReason = reason || null;
     await booking.save();
 
-    // Release the package's "Booked" date if this booking was holding it
-    // (added 2026-09-25). The customer cancel path previously freed
-    // nothing, so a customer-cancelled booking left its date marked
-    // "Booked" forever — the vendor's calendar kept showing the day
-    // blocked and every later customer was refused that date. Shares the
-    // vendor path's exact logic (utils/releaseSlot.js) rather than a
-    // second copy. Best-effort: a cancellation that already succeeded must
-    // not 500 because the calendar write failed.
     try {
       await releaseSlotIfUnused(booking.packageId, booking.eventDate, { excludeBookingId: booking._id });
     } catch (err) {
       console.error(`[cancelBooking] Failed to release slot for package ${booking.packageId}:`, err.message);
     }
 
-    // The team hears about it on Slack (the refund to process); the vendor
-    // in their inbox. Nothing is left for the vendor to act on.
     notifyBookingCancelled(booking).catch((err) =>
       console.error(`[cancelBooking] Slack notify failed for ${booking.bookingId}:`, err.message)
     );
@@ -460,6 +510,7 @@ export const cancelBooking = async (req, res) => {
       refundEstimate,
       refund: booking.refund,
       cancellationPolicy,
+      ...(v2Cancellation ? { v2Cancellation, cancellationRecord: booking.cancellationRecord } : {}),
     });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to cancel booking", error: error.message });
@@ -480,11 +531,24 @@ export const getCancellationPreview = async (req, res) => {
     if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
     const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
     const terms = cancellationTerms(booking, cancellationPolicy.cancellationPolicy);
+    let v2Preview = null;
+    if (booking.acceptedRevisions?.length || booking.packageSnapshot?.policyProfile?.fmsClass) {
+      const affectedLineIds = req.query?.affectedLineIds
+        ? String(req.query.affectedLineIds).split(",").map((s) => s.trim()).filter(Boolean)
+        : null;
+      const { result } = await previewBookingCancellation(booking, {
+        initiator: "CUSTOMER",
+        actualOwner: "CUSTOMER",
+        affectedLineIds,
+      });
+      v2Preview = result;
+    }
     return res.status(200).json({
       status: "SUCCESS",
       bookingId: booking.bookingId,
-      cancellable: !TERMINAL_STATUSES.includes(booking.status) && terms.canSelfCancel,
+      cancellable: !TERMINAL_STATUSES.includes(booking.status) && (v2Preview ? true : terms.canSelfCancel),
       terms,
+      v2Preview,
       refund: booking.refund ?? null,
     });
   } catch (error) {
@@ -814,5 +878,154 @@ export const addDayRequest = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to send request", error: error.message });
+  }
+};
+
+/**
+ * @desc Customer LMC preview — exposes ONLY the consolidated Eventory Service Fee
+ *       and revised total (never reveals internal "LMC convenience fee" line item).
+ * @route POST /api/customer/bookings/:bookingId/lmc/preview
+ */
+export const previewCustomerLmc = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+    const booking = await Booking.findOne(query).lean();
+    if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+
+    const rules = await getActiveRules();
+    const rev = getLatestAcceptedRevision(booking, rules);
+    const profile = resolveBookingPolicyProfile(booking, rules);
+    const siblingCount = booking.orderGroupId
+      ? await Booking.countDocuments({
+          orderGroupId: booking.orderGroupId,
+          _id: { $ne: booking._id },
+          status: { $nin: ["Cancelled", "Declined"] },
+        })
+      : 0;
+
+    const evaluation = evaluateLmc(
+      {
+        ...(req.body?.primitives || {}),
+        linkedSiblingServicesImpactedCount:
+          req.body?.primitives?.linkedSiblingServicesImpactedCount ?? (req.body?.primitives?.affectsSiblingServices ? siblingCount : 0),
+        eventAt: booking.eventDate,
+        requestedBy: "CUSTOMER",
+        serviceProfileKey: profile.serviceProfileKey,
+        vendorType: profile.vendorType,
+        freeChangeWindowDays: profile.freeChangeWindowDays,
+        lmcAffectedValue: req.body?.lmcAffectedValue || 0,
+        existingBaseServiceFee: rev.baseServiceFeeSnapshot + rev.acceptedLmcModifierCumulative,
+      },
+      rules
+    );
+
+    const deltaServiceAmount = Number(req.body?.deltaServiceAmount || 0);
+    const currentVendorTotal = rev.vendorServiceTotal ?? booking.totalAmount ?? 0;
+    const revisedVendorTotal = round2(Math.max(0, currentVendorTotal + deltaServiceAmount));
+
+    return res.status(200).json({
+      status: "SUCCESS",
+      bookingId: booking.bookingId,
+      freeChangeWindow: evaluation.freeChangeWindow.waivedByFreeWindow,
+      classificationLabel: evaluation.classification.label,
+      consolidatedServiceFee: evaluation.customerPresentation.consolidatedServiceFee,
+      revisedServiceTotal: revisedVendorTotal,
+      revisedGrandTotal: round2(revisedVendorTotal + evaluation.customerPresentation.consolidatedServiceFee),
+      requiresExplicitAcceptance: true,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to preview change", error: error.message });
+  }
+};
+
+/** @route POST /api/customer/bookings/:bookingId/lmc */
+export const submitCustomerLmc = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+    const booking = await Booking.findOne(query);
+    if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+    if (TERMINAL_STATUSES.includes(booking.status)) {
+      return res.status(409).json({ status: "FAILED", message: "Booking is in a terminal state" });
+    }
+
+    const { lmcRequest, evaluation } = await createLmcRequestOnBooking(booking, req.body || {}, "CUSTOMER");
+    await booking.save();
+
+    return res.status(201).json({
+      status: "SUCCESS",
+      message: "Change request logged for confirmation",
+      lmcRequest: {
+        lmcId: lmcRequest.lmcId,
+        summary: lmcRequest.summary,
+        status: lmcRequest.status,
+        freeChangeWindow: lmcRequest.waivedByFreeWindow,
+        consolidatedServiceFee: evaluation.customerPresentation.consolidatedServiceFee,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to submit change request", error: error.message });
+  }
+};
+
+/** @route POST /api/customer/bookings/:bookingId/lmc/:lmcId/accept */
+export const acceptCustomerLmc = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+    const booking = await Booking.findOne(query);
+    if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+
+    const reqItem = (booking.lmcRequests || []).find((r) => r.lmcId === req.params.lmcId);
+    if (!reqItem) return res.status(404).json({ status: "FAILED", message: "Change request not found" });
+    if (reqItem.status === "ACCEPTED") {
+      return res.status(409).json({ status: "FAILED", message: "This change revision is already accepted" });
+    }
+
+    const rules = await getActiveRules();
+    const prevRev = getLatestAcceptedRevision(booking, rules);
+    const nextRevNum = (booking.currentRevisionNumber || 1) + 1;
+    const nextLmcCumulative = round2((prevRev.acceptedLmcModifierCumulative || 0) + (reqItem.internalLmcModifier || 0));
+    const revisedLines = Array.isArray(reqItem.affectedLines) && reqItem.affectedLines.length
+      ? prevRev.lines.map((l) => {
+          const patch = reqItem.affectedLines.find((p) => String(p.lineId) === String(l.lineId));
+          return patch ? { ...l.toObject?.() ?? l, ...patch } : l;
+        })
+      : prevRev.lines;
+
+    const newServiceTotal = round2(revisedLines.reduce((s, l) => s + (l.active === false ? 0 : Number(l.value || 0)), 0));
+    const newTotal = round2(newServiceTotal);
+
+    booking.acceptedRevisions.push({
+      revisionNumber: nextRevNum,
+      source: "LMC_ACCEPTED",
+      lmcRequestId: reqItem.lmcId,
+      lines: revisedLines,
+      vendorServiceTotal: newServiceTotal,
+      baseServiceFeeSnapshot: prevRev.baseServiceFeeSnapshot,
+      acceptedLmcModifierCumulative: nextLmcCumulative,
+      totalAmountSnapshot: round2(newServiceTotal + prevRev.baseServiceFeeSnapshot + nextLmcCumulative),
+      acceptedAt: new Date(),
+      acceptedBy: "CUSTOMER",
+    });
+    booking.currentRevisionNumber = nextRevNum;
+    booking.totalAmount = newTotal;
+    booking.convenienceFee = round2((prevRev.baseServiceFeeSnapshot || 0) + nextLmcCumulative);
+    reqItem.status = "ACCEPTED";
+    reqItem.customerAcceptedAt = new Date();
+    reqItem.resultingRevisionNumber = nextRevNum;
+
+    await booking.save();
+
+    return res.status(200).json({
+      status: "SUCCESS",
+      message: "Updated booking revision accepted",
+      revisionNumber: nextRevNum,
+      consolidatedServiceFee: booking.convenienceFee,
+      totalAmount: booking.totalAmount,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to accept booking revision", error: error.message });
   }
 };

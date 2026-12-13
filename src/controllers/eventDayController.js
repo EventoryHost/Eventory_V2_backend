@@ -9,6 +9,7 @@ import {
 } from "../validators/eventDayValidators.js";
 import { failed, findBooking, invalid, notFound } from "./bookingController.js";
 import { resolveVendorActions } from "../services/vendorNotificationService.js";
+import { applyFulfilmentMilestoneToBooking } from "../services/policy/bookingPolicyService.js";
 
 /**
  * The vendor's event-day flow on a Confirmed booking — check in, prove the
@@ -83,6 +84,7 @@ export const checkIn = async (req, res) => {
     }
 
     booking.checkedInAt = now;
+    await applyFulfilmentMilestoneToBooking(booking, { key: "ARRIVED", actorRole: "VENDOR", at: now });
     return await saveAndRespond(res, booking, "Checked in");
   } catch (error) {
     return failed(res, "Failed to check in", error);
@@ -107,6 +109,12 @@ export const completeSetup = async (req, res) => {
 
     booking.setupPhotos = validation.value.photos;
     booking.setupCompletedAt = new Date();
+    await applyFulfilmentMilestoneToBooking(booking, {
+      key: "SERVICE_READY",
+      actorRole: "VENDOR",
+      at: booking.setupCompletedAt,
+      proofUrl: validation.value.photos?.[0] || null,
+    });
     resolveVendorActions(booking.vendorId, booking.bookingId, ["eventDay.setupDueSoon", "eventDay.setupOverdue"]);
     return await saveAndRespond(res, booking, "Setup completed");
   } catch (error) {
@@ -186,9 +194,50 @@ export const completeTeardown = async (req, res) => {
     }
 
     booking.teardownCompletedAt = now;
+    await applyFulfilmentMilestoneToBooking(booking, { key: "TEARDOWN_COMPLETED", actorRole: "VENDOR", at: now });
     return await saveAndRespond(res, booking, "Teardown completed");
   } catch (error) {
     return failed(res, "Failed to complete teardown", error);
+  }
+};
+
+/** @route POST /api/bookings/:bookingId/event-day/milestone */
+export const recordMilestone = async (req, res) => {
+  try {
+    const booking = await loadConfirmedBooking(req, res);
+    if (!booking) return;
+    const { key, proofUrl, notes } = req.body || {};
+    if (!key) return rejected(res, 400, "milestone key is required");
+    await applyFulfilmentMilestoneToBooking(booking, {
+      key,
+      actorRole: "VENDOR",
+      proofUrl: proofUrl || null,
+      notes: notes || null,
+    });
+    return await saveAndRespond(res, booking, `Milestone ${key} recorded`);
+  } catch (error) {
+    return failed(res, error.message || "Failed to record milestone", error);
+  }
+};
+
+/** @route POST /api/bookings/:bookingId/event-day/at-risk */
+export const flagAtRisk = async (req, res) => {
+  try {
+    const booking = await loadConfirmedBooking(req, res);
+    if (!booking) return;
+    const { recoveryStatus = "AT_RISK", reason = null } = req.body || {};
+    if (!["NONE", "AT_RISK", "RECOVERY_IN_PROGRESS", "RESOLVED"].includes(recoveryStatus)) {
+      return rejected(res, 400, "Invalid recoveryStatus");
+    }
+    booking.fulfilment = {
+      ...(booking.fulfilment?.toObject?.() ?? booking.fulfilment ?? {}),
+      recoveryStatus,
+      recoveryReason: reason,
+      recoveryUpdatedAt: new Date(),
+    };
+    return await saveAndRespond(res, booking, `Recovery status updated to ${recoveryStatus}`);
+  } catch (error) {
+    return failed(res, "Failed to update recovery status", error);
   }
 };
 

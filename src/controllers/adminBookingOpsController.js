@@ -42,6 +42,16 @@ import {
   resolveVendorActions,
 } from "../services/vendorNotificationService.js";
 import { BOOKING_RESPONSE_TYPES } from "../constants/vendorNotificationTypes.js";
+import { getActiveRules } from "../services/commercial/ruleSetService.js";
+import {
+  initializeBookingPolicyState,
+  previewBookingCancellation,
+  recordCancellationLedgers,
+  recordFailureAndReplacementLedgers,
+  applyCommitmentEventToBooking,
+  applyFulfilmentMilestoneToBooking,
+  createLmcRequestOnBooking,
+} from "../services/policy/bookingPolicyService.js";
 
 /**
  * Booking operations the Eventory team runs from the V2 admin portal, on the
@@ -374,6 +384,9 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
     }
   }
 
+  const activeRules = await getActiveRules();
+  initializeBookingPolicyState(booking, activeRules, { accepted: status === "Confirmed" });
+
   return { booking, pkg };
 };
 
@@ -480,6 +493,21 @@ export const acknowledgeBooking = async (req, res) => {
     if (pendingRequestCount(booking) === 0 && (booking.customizeRequests.length || booking.changeRequests.length)) {
       booking.proposalResponse = { status: "Accepted", respondedAt: now };
     }
+    if (!booking.commitmentState?.currentState || booking.commitmentState.currentState === "C0") {
+      applyCommitmentEventToBooking(booking, {
+        eventType: "BOOKING_CONFIRMED",
+        costCategory: "NONE",
+        actorRole: "ADMIN",
+        actorId: "ADMIN",
+        notes: "Acknowledged by Eventory",
+      });
+    }
+    await applyFulfilmentMilestoneToBooking(booking, {
+      key: "BOOKING_CONFIRMED",
+      actorRole: "ADMIN",
+      at: now,
+      notes: "Acknowledged by Eventory",
+    });
     appendNote(booking, "Acknowledged and confirmed by the Eventory team.");
     if (!(await saveOr400(res, booking))) return;
 
@@ -528,7 +556,7 @@ export const cancelBooking = async (req, res) => {
   try {
     const booking = await loadBooking(req, res);
     if (!booking) return;
-    const result = await cancelInPlace(booking, req.body.cancelledBy, req.body.reason);
+    const result = await cancelInPlace(booking, req.body.cancelledBy, req.body.reason, req.body);
     if (result.error) return fail(res, 400, result.error);
     if (!(await saveOr400(res, booking))) return;
     await afterCancel(booking);
@@ -542,15 +570,34 @@ export const cancelBooking = async (req, res) => {
   }
 };
 
-const cancelInPlace = async (booking, cancelledBy, reason) => {
+const cancelInPlace = async (booking, cancelledBy, reason, options = {}) => {
   if (TERMINAL_STATUSES.includes(booking.status)) {
     return { error: `Cannot cancel a booking with status "${booking.status}".` };
   }
+  const actualOwner =
+    options.actualOwner || (cancelledBy === "Customer" ? "CUSTOMER" : "VENDOR");
+  const initiator =
+    options.initiator || (cancelledBy === "Customer" ? "CUSTOMER" : "VENDOR");
+
+  if (booking.acceptedRevisions?.length || booking.packageSnapshot?.policyProfile?.fmsClass || options.useV2Policy) {
+    const { result } = await previewBookingCancellation(booking, {
+      initiator,
+      actualOwner,
+      affectedLineIds: options.affectedLineIds,
+      verifiedIrreversibleCost: options.verifiedIrreversibleCost,
+      approvedReservationLoss: options.approvedReservationLoss,
+      executedValue: options.executedValue,
+      sharedCustomerResponsibilityPct: options.sharedCustomerResponsibilityPct,
+      approvedEmergencyCustomerPct: options.approvedEmergencyCustomerPct,
+    });
+    await recordCancellationLedgers(booking, result, options.actorId || "ADMIN");
+  }
+
   booking.status = "Cancelled";
   booking.cancelledAt = new Date();
   booking.cancelledBy = cancelledBy === "Customer" ? "Customer" : "Vendor";
   booking.cancellationReason = `Cancelled by Eventory: ${String(reason || "").trim()}`.slice(0, 1000);
-  // Money taken is for the team to refund by hand (PUT /:bookingId/refund).
+  // Fallback refund state if pre-V2 booking with money taken
   if ((booking.totalReceived || 0) > 0 && !booking.refund) {
     booking.refund = {
       paid: booking.totalReceived,
@@ -928,10 +975,29 @@ export const reassignBooking = async (req, res) => {
       booking.totalReceived = round2(receivedTotal + unattributed);
     }
     booking.convenienceFee = old.convenienceFee ?? null;
+    booking.orderGroupId = old.orderGroupId || null;
     appendNote(booking, `Reassigned by Eventory from ${old.bookingId} (vendor ${old.vendorId}). Reason: ${reason}`);
     if (!(await saveOr400(res, booking))) return;
 
-    await cancelInPlace(old, "Vendor", `Reassigned to ${booking.bookingId} — ${reason}`);
+    await cancelInPlace(old, "Vendor", `Reassigned to ${booking.bookingId} — ${reason}`, {
+      actualOwner: "VENDOR",
+      initiator: "EVENTORY",
+    });
+    // Record Vendor Failure + Automatic Replacement Protection when replacement cost is higher
+    if (old.acceptedRevisions?.length || (booking.totalAmount || 0) !== (old.totalAmount || 0)) {
+      await recordFailureAndReplacementLedgers(
+        old,
+        {
+          replacementRequired: true,
+          applicableVendorFailureRecovery: req.body?.applicableVendorFailureRecovery || 0,
+        },
+        {
+          replacementCost: booking.totalAmount || 0,
+          replacementBookingId: booking.bookingId,
+          actorId: "ADMIN",
+        }
+      );
+    }
     // The refund record would double-count money that moved to the new booking.
     old.refund = null;
     await old.save();
@@ -1033,6 +1099,12 @@ const EVENT_DAY_STEPS = {
   },
 };
 
+const EVENT_DAY_MILESTONE_MAP = {
+  "check-in": "ARRIVED",
+  setup: "SERVICE_READY",
+  teardown: "TEARDOWN_COMPLETED",
+};
+
 /** @route POST /api/admin/bookings/:bookingId/event-day/:step   body { photos?, at? } */
 export const eventDayStep = async (req, res) => {
   try {
@@ -1046,6 +1118,15 @@ export const eventDayStep = async (req, res) => {
     const at = req.body?.at || new Date();
     const problem = apply(booking, at, req.body || {});
     if (problem) return fail(res, 409, problem);
+    const milestoneKey = EVENT_DAY_MILESTONE_MAP[req.params.step];
+    if (milestoneKey) {
+      await applyFulfilmentMilestoneToBooking(booking, {
+        key: milestoneKey,
+        actorRole: "ADMIN",
+        at: new Date(at),
+        proofUrl: req.body?.photos?.[0] || null,
+      });
+    }
     appendNote(booking, `Event day: ${req.params.step} recorded by Eventory for the vendor.`);
     if (!(await saveOr400(res, booking))) return;
     return respond(res, booking);
@@ -1148,5 +1229,126 @@ export const updateIssue = async (req, res) => {
     return respond(res, booking);
   } catch (error) {
     return serverError(res, "update issue", error);
+  }
+};
+
+// ─── V2 Policy Admin Operations (API Ready for Phase 2 UI) ───────────────
+
+/** @route POST /api/admin/bookings/:bookingId/cancellation/preview */
+export const previewAdminCancellation = async (req, res) => {
+  try {
+    const booking = await loadBooking(req, res);
+    if (!booking) return;
+    const { result, revisionNumber, commitmentSummary } = await previewBookingCancellation(booking, req.body || {});
+    return res.status(200).json({
+      success: true,
+      bookingId: booking.bookingId,
+      revisionNumber,
+      commitmentSummary,
+      evaluation: result,
+    });
+  } catch (error) {
+    return serverError(res, "preview cancellation", error);
+  }
+};
+
+/** @route PATCH /api/admin/bookings/:bookingId/commitment-events/:commitmentEventId */
+export const verifyCommitmentEvent = async (req, res) => {
+  try {
+    const booking = await loadBooking(req, res);
+    if (!booking) return;
+    const ev = (booking.commitmentEvents || []).find(
+      (c) => c.commitmentEventId === req.params.commitmentEventId
+    );
+    if (!ev) return fail(res, 404, "Commitment event not found");
+
+    const { verificationStatus, verifiedAmount, verificationNote, verifiedBy } = req.body || {};
+    ev.verificationStatus = verificationStatus;
+    if (verifiedAmount !== undefined) ev.verifiedAmount = verifiedAmount;
+    if (verificationNote !== undefined) ev.verificationNote = verificationNote;
+    ev.verifiedBy = verifiedBy || "EM";
+    ev.verifiedAt = new Date();
+
+    appendNote(
+      booking,
+      `Commitment evidence ${ev.commitmentEventId} marked ${verificationStatus} (₹${ev.verifiedAmount ?? ev.amount}).`
+    );
+    if (!(await saveOr400(res, booking))) return;
+    return respond(res, booking);
+  } catch (error) {
+    return serverError(res, "verify commitment event", error);
+  }
+};
+
+/** @route POST /api/admin/bookings/:bookingId/lmc */
+export const adminCreateLmc = async (req, res) => {
+  try {
+    const booking = await loadBooking(req, res);
+    if (!booking) return;
+    const { lmcRequest, evaluation } = await createLmcRequestOnBooking(booking, req.body || {}, "ADMIN");
+    if (!(await saveOr400(res, booking))) return;
+    return res.status(201).json({ success: true, lmcRequest, evaluation });
+  } catch (error) {
+    return serverError(res, "create admin LMC request", error);
+  }
+};
+
+/** @route POST /api/admin/bookings/:bookingId/fulfilment/milestone */
+export const adminFulfilmentMilestone = async (req, res) => {
+  try {
+    const booking = await loadBooking(req, res);
+    if (!booking) return;
+    const fulfilment = await applyFulfilmentMilestoneToBooking(booking, {
+      key: req.body.key,
+      actorRole: req.body.actorRole || "ADMIN",
+      proofUrl: req.body.proofUrl || null,
+      notes: req.body.notes || null,
+      at: req.body.at || new Date(),
+    });
+    if (!(await saveOr400(res, booking))) return;
+    return res.status(200).json({ success: true, fulfilment });
+  } catch (error) {
+    return serverError(res, "record fulfilment milestone", error);
+  }
+};
+
+/** @route PATCH /api/admin/bookings/:bookingId/fulfilment/recovery */
+export const adminRecoveryOverlay = async (req, res) => {
+  try {
+    const booking = await loadBooking(req, res);
+    if (!booking) return;
+    booking.fulfilment = {
+      ...(booking.fulfilment?.toObject?.() ?? booking.fulfilment ?? {}),
+      recoveryStatus: req.body.recoveryStatus,
+      recoveryReason: req.body.recoveryReason || null,
+      recoveryUpdatedAt: new Date(),
+    };
+    appendNote(booking, `Fulfilment overlay set to ${req.body.recoveryStatus}${req.body.recoveryReason ? `: ${req.body.recoveryReason}` : ""}.`);
+    if (!(await saveOr400(res, booking))) return;
+    return respond(res, booking);
+  } catch (error) {
+    return serverError(res, "update recovery overlay", error);
+  }
+};
+
+/** @route POST /api/admin/bookings/:bookingId/failure/assess */
+export const assessVendorFailure = async (req, res) => {
+  try {
+    const booking = await loadBooking(req, res);
+    if (!booking) return;
+    const evaluation = await recordFailureAndReplacementLedgers(booking, req.body || {}, {
+      replacementCost: req.body?.replacementCost || 0,
+      replacementBookingId: req.body?.replacementBookingId || null,
+      actorId: req.body?.assessedBy || "ADMIN",
+    });
+    if (!(await saveOr400(res, booking))) return;
+    return res.status(200).json({
+      success: true,
+      failureCase: booking.failureCase,
+      replacementCase: booking.replacementCase,
+      evaluation,
+    });
+  } catch (error) {
+    return serverError(res, "assess vendor failure", error);
   }
 };
