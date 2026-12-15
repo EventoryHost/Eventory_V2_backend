@@ -6,6 +6,7 @@ import pavStep2Schema from "./schemas/pavStep2Schema.js";
 import djArtistStep2Schema from "./schemas/djArtistStep2Schema.js";
 import makeupArtistStep2Schema from "./schemas/makeupArtistStep2Schema.js";
 import policySchema from "./schemas/policySchema.js";
+import { PackagePolicyProfileSchema } from "./schemas/policyV2Schemas.js";
 
 const mediaSchema = {
   url: { type: String },
@@ -202,6 +203,7 @@ const venueSchema = new mongoose.Schema({
     cancellationPolicy: policySchema,
     lastMinutePolicy: policySchema,
     generalPolicies: [policySchema],
+    policyProfile: { type: PackagePolicyProfileSchema, default: null },
   },
 
   step4_sampleMedia: {

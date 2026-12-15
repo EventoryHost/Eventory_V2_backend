@@ -49,6 +49,8 @@ export const listPayouts = async (req, res) => {
     }
     const bookingId = queryString(req.query.bookingId);
     if (bookingId) filter.bookingId = bookingId;
+    const entryType = queryString(req.query.entryType);
+    if (entryType) filter.entryType = entryType;
 
     const vendor = queryString(req.query.vendor);
     if (vendor) {
@@ -79,7 +81,7 @@ export const listPayouts = async (req, res) => {
       }
     }
 
-    const [rows, total, totals] = await Promise.all([
+    const [rows, total, totals, byEntryType] = await Promise.all([
       Transaction.find(filter)
         .sort({ createdAt: status === "Received" ? -1 : 1 })
         .skip((page - 1) * limit)
@@ -89,6 +91,10 @@ export const listPayouts = async (req, res) => {
       Transaction.aggregate([
         { $match: filter },
         { $group: { _id: "$status", count: { $sum: 1 }, amount: { $sum: "$amount" } } },
+      ]),
+      Transaction.aggregate([
+        { $match: filter },
+        { $group: { _id: { $ifNull: ["$entryType", "MILESTONE_PAYOUT"] }, count: { $sum: 1 }, amount: { $sum: "$amount" } } },
       ]),
     ]);
 
@@ -151,6 +157,7 @@ export const listPayouts = async (req, res) => {
       success: true,
       data,
       totals: Object.fromEntries(totals.map((t) => [t._id, { count: t.count, amount: round2(t.amount) }])),
+      byEntryType: Object.fromEntries(byEntryType.map((t) => [t._id, { count: t.count, amount: round2(t.amount) }])),
       pagination: { total, page, pages: Math.ceil(total / limit) },
     });
   } catch (error) {

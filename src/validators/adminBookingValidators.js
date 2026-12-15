@@ -401,6 +401,65 @@ export const adminDeclineSchema = z.object({ reason: reason.optional() });
 export const adminCancelSchema = z.object({
   cancelledBy: z.enum(["Vendor", "Customer"]),
   reason: reason.min(1, "reason is required"),
+  initiator: z.enum(["CUSTOMER", "VENDOR", "EVENTORY"]).optional(),
+  actualOwner: z.enum(["CUSTOMER", "VENDOR", "EVENTORY", "SHARED", "EXTERNAL"]).optional(),
+  affectedLineIds: z.array(z.string().trim().min(1)).optional(),
+  verifiedIrreversibleCost: z.number().min(0).optional(),
+  approvedReservationLoss: z.number().min(0).optional(),
+  executedValue: z.number().min(0).optional(),
+  sharedCustomerResponsibilityPct: z.number().min(0).max(100).optional(),
+  approvedEmergencyCustomerPct: z.number().min(0).max(100).optional(),
+  useV2Policy: z.boolean().optional(),
+});
+
+export const adminVerifyCommitmentSchema = z.object({
+  verificationStatus: z.enum(["PENDING", "VERIFIED", "PARTIALLY_VERIFIED", "REJECTED"]),
+  verifiedAmount: z.number().min(0).nullable().optional(),
+  verificationNote: nullableString(500).optional(),
+  verifiedBy: z.string().trim().max(100).optional(),
+});
+
+export const adminLmcSchema = z.object({
+  summary: z.string().trim().min(1).max(500),
+  requestedBy: z.enum(["CUSTOMER", "VENDOR", "ADMIN"]).optional(),
+  lmcAffectedValue: z.number().min(0).max(100000000).default(0),
+  emOverrideClass: z.enum(["NONE", "SIMPLE", "COORDINATED", "COMPLEX", "CRITICAL"]).optional(),
+  emOverrideReason: nullableString(500).optional(),
+  isInFreeChangeWindow: z.boolean().optional(),
+  primitives: z.record(z.string(), z.any()).optional(),
+  affectedLines: z.array(z.record(z.string(), z.any())).optional(),
+});
+
+export const adminFulfilmentMilestoneSchema = z.object({
+  key: z.string().trim().min(1).max(80),
+  actorRole: z.enum(["VENDOR", "CUSTOMER", "ADMIN", "SYSTEM"]).optional(),
+  proofUrl: z.string().trim().url().max(2000).nullable().optional(),
+  notes: nullableString(500).optional(),
+  at: nullableDate.optional(),
+});
+
+export const adminRecoveryOverlaySchema = z.object({
+  recoveryStatus: z.enum(["NONE", "AT_RISK", "RECOVERY_IN_PROGRESS", "RESOLVED"]),
+  recoveryReason: nullableString(500).optional(),
+});
+
+export const adminFailureAssessSchema = z.object({
+  explicitSeverity: z.enum(["S1", "S2", "S3", "S4"]).optional(),
+  isNoShowOrAbandoned: z.boolean().optional(),
+  safetyOrFraudBreach: z.boolean().optional(),
+  replacementRequired: z.boolean().optional(),
+  recoveryFeasible: z.boolean().optional(),
+  arrived: z.boolean().optional(),
+  serviceReadyByBreachMinutes: z.number().min(0).optional(),
+  impactedScopePct: z.number().min(0).max(1).optional(),
+  unrecoveredDeliverableCount: z.number().int().min(0).optional(),
+  customerImpact: z.enum(["LOW", "MODERATE", "HIGH", "SEVERE"]).optional(),
+  approvedEmergencyWaiver: z.number().min(0).optional(),
+  emergencyWaiverExceptionApproved: z.boolean().optional(),
+  replacementCost: z.number().min(0).optional(),
+  replacementBookingId: z.string().trim().max(100).nullable().optional(),
+  applicableVendorFailureRecovery: z.number().min(0).optional(),
+  assessedBy: z.string().trim().max(100).optional(),
 });
 
 export const adminReassignSchema = z.object({

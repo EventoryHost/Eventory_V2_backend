@@ -10,6 +10,12 @@ import {
   PaymentMilestoneSchema,
   PricingSchema,
 } from "./schemas/negotiationSchemas.js";
+import {
+  BookingRevisionSchema,
+  CommitmentEventSchema,
+  FulfilmentStateSchema,
+  LMCRequestSchema,
+} from "./schemas/policyV2Schemas.js";
 
 export {
   MILESTONE_STATUSES,
@@ -758,6 +764,23 @@ const BookingSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+
+    // ─── V2 Policy, Order Linkage, Revisions, C0-C5, LMC & Failure/Replacement ───
+    orderGroupId: { type: String, default: null, index: true },
+    checkoutSessionId: { type: String, ref: "CheckoutSession", default: null },
+    currentRevisionNumber: { type: Number, default: 1 },
+    acceptedRevisions: { type: [BookingRevisionSchema], default: [] },
+    commitmentState: {
+      currentState: { type: String, enum: ["C0", "C1", "C2", "C3", "C4", "C5"], default: "C0" },
+      lineStates: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    },
+    commitmentEvents: { type: [CommitmentEventSchema], default: [] },
+    fulfilment: { type: FulfilmentStateSchema, default: () => ({}) },
+    lmcRequests: { type: [LMCRequestSchema], default: [] },
+    cancellationRecord: { type: mongoose.Schema.Types.Mixed, default: null },
+    failureCase: { type: mongoose.Schema.Types.Mixed, default: null },
+    replacementCase: { type: mongoose.Schema.Types.Mixed, default: null },
+
     // Set when the vendor's account is purged. The booking is the customer's
     // record too, so it is retained and anonymised rather than deleted.
     vendorDeleted: {

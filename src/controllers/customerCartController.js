@@ -7,7 +7,7 @@ import WishlistItem from "../models/WishlistItem.js";
 import { computeAvailability, validateTimeSlotSelection } from "../utils/packageAvailability.js";
 import { round2 } from "../utils/money.js";
 import { buildLineSnapshot } from "../utils/packageSnapshot.js";
-import { computeCartQuote } from "../services/cartPricingService.js";
+import { computeCartQuote, computeUnselectedCartLines } from "../services/cartPricingService.js";
 import { resolveVendorRefId } from "../utils/resolveVendor.js";
 import { getEffectivePackagePrice } from "../utils/packagePrice.js";
 import { recordCommercialEvent } from "../services/commercial/commercialEvents.js";
@@ -239,11 +239,15 @@ export const getCartQuote = async (req, res) => {
     if (!cart) {
       return res.status(200).json({ status: "SUCCESS", quote: null, message: "No cart to quote" });
     }
-    const quote = await computeCartQuote(cart);
+    const [quote, unselectedLines] = await Promise.all([
+      computeCartQuote(cart),
+      // Display-only prices for items left unselected, so a row's price doesn't change when it is (de)selected.
+      computeUnselectedCartLines(cart).catch(() => []),
+    ]);
     if (!quote) {
-      return res.status(200).json({ status: "SUCCESS", quote: null, message: "No items selected for checkout" });
+      return res.status(200).json({ status: "SUCCESS", quote: null, unselectedLines, message: "No items selected for checkout" });
     }
-    return res.status(200).json({ status: "SUCCESS", quote });
+    return res.status(200).json({ status: "SUCCESS", quote, unselectedLines });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to compute cart quote", error: error.message });
   }

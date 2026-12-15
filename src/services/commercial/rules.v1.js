@@ -24,11 +24,14 @@
  * ----------------------------------------------------------------------------
  */
 
+import { POLICY_RULES_V1 } from "../policy/policyRules.v1.js";
+
 export const RULES_V1 = {
   versions: {
     category: "CAT-1.0",
     pricing: "PRC-1.0",
     tax: "TAX-1.0",
+    policy: "POL-1.0",
   },
 
   // ── §3 Pre-Eventory score ───────────────────────────────────────────────
@@ -299,7 +302,10 @@ export const RULES_V1 = {
     "MICRO_NO_FEE_CEILING",
     "MICRO_NO_MCT_MINIMUM",
     "TRIAL_FLOOR_USES_SHADOW_COMMISSION",
+    "RESIDUAL_SPLIT_75_25_OVERRIDE",
   ],
+
+  v2Policy: POLICY_RULES_V1,
 };
 
 export default RULES_V1;

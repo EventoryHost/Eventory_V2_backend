@@ -13,6 +13,7 @@ import {
   markBookingSeen,
   raiseVendorBookingIssue,
   completeBooking,
+  submitCommitmentEvent,
 } from "../controllers/bookingController.js";
 import {
   checkIn,
@@ -23,6 +24,8 @@ import {
   setGroundContact,
   removeGroundContact,
   updateDayRequest,
+  recordMilestone,
+  flagAtRisk,
 } from "../controllers/eventDayController.js";
 import { raiseVendorCharge, withdrawVendorCharge } from "../controllers/extraChargeController.js";
 import { requireVendor, ownerOfBooking, ownerOfVendorParam } from "../middlewares/vendorAuth.js";
@@ -739,6 +742,7 @@ router.put("/:bookingId/decline", ownsBooking, declineBooking);
  *         description: Server error
  */
 router.put("/:bookingId/cancel", ownsBooking, cancelBooking);
+router.post("/:bookingId/commitment-events", ownsBooking, submitCommitmentEvent);
 
 // ============================================================
 //  PACKAGE CHANGE REQUESTS
@@ -1309,6 +1313,8 @@ router.delete("/:bookingId/event-day/ground-contact", ownsBooking, removeGroundC
  *       404: { description: Booking or day request not found }
  */
 router.post("/:bookingId/event-day/day-requests/:requestId/update", ownsBooking, updateDayRequest);
+router.post("/:bookingId/event-day/milestone", ownsBooking, recordMilestone);
+router.post("/:bookingId/event-day/at-risk", ownsBooking, flagAtRisk);
 
 /**
  * @swagger

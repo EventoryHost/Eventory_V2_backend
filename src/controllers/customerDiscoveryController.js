@@ -150,6 +150,71 @@ function normalizePackagePricing(pkg) {
   return pkg;
 }
 
+// ---- Package keyword search helpers --------------------------------------
+const SEARCH_STOP_WORDS = new Set(["a", "an", "and", "at", "for", "in", "of", "on", "the", "to", "with"]);
+// Words every decor-style package contains. Dropped from a multi-word search
+// ("car decoration" -> "car") so they can't narrow the results to the few
+// packages that happen to spell the whole phrase; kept if they are the only word.
+const SEARCH_GENERIC_WORDS = new Set([
+  "decoration", "decorations", "decor", "decorating", "decorator", "decorators",
+  "setup", "setups", "package", "packages", "service", "services", "idea", "ideas",
+]);
+const MAX_SEARCH_TOKENS = 5;
+
+function parseSearchTokens(q) {
+  const words = String(q ?? "")
+    .slice(0, 60)
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => w && !SEARCH_STOP_WORDS.has(w));
+  const unique = [...new Set(words)];
+  const specific = unique.filter((w) => !SEARCH_GENERIC_WORDS.has(w));
+  const chosen = (specific.length ? specific : unique).slice(0, MAX_SEARCH_TOKENS);
+  // Plain plural -> singular so "balloons" also finds "balloon" (pattern below allows the s back).
+  return chosen.map((w) => (w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w));
+}
+
+// Short words match as whole words only ("car" must not hit "carpet" or "card");
+// longer words match from the start of a word so partial typing still works.
+function tokenPattern(token) {
+  const safe = escapeRegex(token);
+  return token.length <= 3 ? `\\b${safe}(?:s|es)?\\b` : `\\b${safe}`;
+}
+
+// Vendor business-name lookups, cached briefly so rapid repeat searches
+// (typing, paging, the page's retries) don't each scan the vendors collection.
+const vendorTokenCache = new Map();
+const VENDOR_TOKEN_TTL_MS = 60_000;
+
+async function findVendorIdsByTokens(tokens) {
+  const now = Date.now();
+  const result = new Map();
+  const missing = [];
+  for (const token of tokens) {
+    const hit = vendorTokenCache.get(token);
+    if (hit && hit.expires > now) result.set(token, hit.ids);
+    else missing.push(token);
+  }
+  if (missing.length) {
+    const vendors = await Vendor.find({
+      $or: missing.map((token) => ({ businessName: { $regex: tokenPattern(token), $options: "i" } })),
+    })
+      .select("_id id businessName")
+      .limit(200)
+      .lean();
+    for (const token of missing) {
+      const rx = new RegExp(tokenPattern(token), "i");
+      // Package.vendorId is stored as either Vendor._id or the business id string.
+      const ids = vendors.filter((v) => rx.test(v.businessName ?? "")).flatMap((v) => [v._id, v.id]).filter(Boolean);
+      result.set(token, ids);
+      if (vendorTokenCache.size > 500) vendorTokenCache.clear();
+      vendorTokenCache.set(token, { ids, expires: now + VENDOR_TOKEN_TTL_MS });
+    }
+  }
+  return result;
+}
+
+
 /**
  * @desc Browse/search Live packages by event category, vendor type, city,
  * guest count, date availability, and price range.
@@ -176,39 +241,44 @@ export const browsePackages = async (req, res) => {
     // below), not a new pattern. Deliberately NOT anchored (unlike
     // eventCategory's `^...$` exact match) since this is meant to match
     // substrings/partial words, not a value picked from a dropdown.
-    if (q) {
-      const qRegex = { $regex: escapeRegex(q), $options: "i" };
-      // Vendor's business name lives on Vendor, not Package — resolve
-      // matching vendors first, same two-step pattern the `city` filter
-      // below uses. Matched against BOTH Vendor._id and Vendor.id (the
-      // business-id string), since Package.vendorId is inconsistently
-      // stored as either — see resolveVendorForPackage's own comment on why
-      // that mismatch exists across this codebase's seed data.
-      const qVendors = await Vendor.find({ businessName: qRegex }).select("_id id");
-      const qVendorIds = qVendors.flatMap((v) => [v._id, v.id]).filter(Boolean);
-
-      query.$or = [
-        { "step1_eventAndCrew.packageName": qRegex },
-        { "step1_eventAndCrew.eventCategories": { $elemMatch: qRegex } },
-        ...(qVendorIds.length ? [{ vendorId: { $in: qVendorIds } }] : []),
-        // Packages page "Popular Package Categories" chips ("Balloons",
-        // "Table Decoration", ...) link here as `q=<chip title>` — those are
-        // package SETUP CONTENTS, not package names/event categories, so
-        // without this a chip like "Balloons" matched nothing unless a
-        // vendor happened to put the word in the package title. Matches
-        // Decorator's step2 setup/item fields (name, itemType, subCategory,
-        // themes, structures) PLUS every vendor type's shared `included`
-        // field (step2_productsAndPricing.included — the vendor's own "part
-        // of this package" list). A vendor type whose schema doesn't have a
-        // given field just never matches on it — harmless, not an error.
-        { "step2_productsAndPricing.setups.name": qRegex },
-        { "step2_productsAndPricing.setups.items.name": qRegex },
-        { "step2_productsAndPricing.setups.items.itemType": qRegex },
-        { "step2_productsAndPricing.setups.items.subCategory": qRegex },
-        { "step2_productsAndPricing.setups.themes": { $elemMatch: qRegex } },
-        { "step2_productsAndPricing.setups.structures": { $elemMatch: qRegex } },
-        { "step2_productsAndPricing.included": { $elemMatch: qRegex } },
-      ];
+    // Keyword search — every meaningful word the customer typed must be found
+    // somewhere in the package (name, event types, about/included list, setups,
+    // items, add-ons or the vendor's business name). "car decoration" and "car"
+    // therefore both find car packages: generic words like "decoration" are
+    // dropped (see parseSearchTokens) rather than demanded as an exact phrase.
+    const searchTokens = parseSearchTokens(q);
+    if (searchTokens.length) {
+      const vendorIdsByToken = await findVendorIdsByTokens(searchTokens);
+      for (const token of searchTokens) {
+        const rx = { $regex: tokenPattern(token), $options: "i" };
+        const vendorIds = vendorIdsByToken.get(token) ?? [];
+        query.$and.push({
+          $or: [
+            { "step1_eventAndCrew.packageName": rx },
+            { "step1_eventAndCrew.eventCategories": { $elemMatch: rx } },
+            ...(vendorIds.length ? [{ vendorId: { $in: vendorIds } }] : []),
+            // "About" text is step2 `included`; setups/items/add-ons cover
+            // Decorator packages. A vendor type whose schema lacks a field
+            // just never matches on it.
+            { "step2_productsAndPricing.included": { $elemMatch: rx } },
+            { "step2_productsAndPricing.setups.name": rx },
+            { "step2_productsAndPricing.setups.description": rx },
+            { "step2_productsAndPricing.setups.decoratingWhat": rx },
+            { "step2_productsAndPricing.setups.referenceStyle": rx },
+            { "step2_productsAndPricing.setups.partOfSetup": rx },
+            { "step2_productsAndPricing.setups.themes": { $elemMatch: rx } },
+            { "step2_productsAndPricing.setups.structures": { $elemMatch: rx } },
+            { "step2_productsAndPricing.setups.structuresIncluded": { $elemMatch: rx } },
+            { "step2_productsAndPricing.setups.items.name": rx },
+            { "step2_productsAndPricing.setups.items.itemType": rx },
+            { "step2_productsAndPricing.setups.items.subCategory": rx },
+            { "step2_productsAndPricing.setups.items.description": rx },
+            { "step2_productsAndPricing.addOns.name": rx },
+            { "step2_productsAndPricing.addOns.category": rx },
+            { "step2_productsAndPricing.addOns.subCategory": rx },
+          ],
+        });
+      }
     }
 
     if (vendorType) query.vendorType = vendorType;
@@ -1491,6 +1561,71 @@ export const getVendorFilters = async (req, res) => {
 };
 
 /**
+ * "Recommended" vendor ranking: profile completion, number of locations
+ * served and number of bookings, each scaled against the best vendor in the
+ * current result set (0..1) and blended. Ties fall back to rating, then
+ * newest. Scoring needs every matching vendor, so it loads the few fields it
+ * needs for all of them, ranks, and only then fetches the requested page.
+ */
+const RANK_WEIGHTS = { completion: 0.35, locations: 0.3, bookings: 0.35 };
+
+function countServedLocations(serviceAreas) {
+  if (!Array.isArray(serviceAreas)) return 0;
+  let count = 0;
+  for (const item of serviceAreas) {
+    if (typeof item === "string") count += item.trim() ? 1 : 0;
+    else if (item && typeof item === "object") {
+      count += 1 + (Array.isArray(item.sublocalities) ? item.sublocalities.length : 0);
+    }
+  }
+  return count;
+}
+
+async function findRankedVendors(query, page, limit) {
+  const candidates = await Vendor.find(query)
+    .select("id serviceAreas rating reviewsCount createdAt verification.completionPercent")
+    .lean();
+  const total = candidates.length;
+  if (total === 0) return { vendors: [], total: 0 };
+
+  // Booking.vendorId is a string holding either the Vendor _id or its "VEN…" id.
+  const keys = candidates.flatMap((v) => [String(v._id), v.id && String(v.id)]).filter(Boolean);
+  const bookingRows = await Booking.aggregate([
+    { $match: { vendorId: { $in: keys }, status: { $nin: EXCLUDED_FROM_POPULARITY_COUNT } } },
+    { $group: { _id: "$vendorId", count: { $sum: 1 } } },
+  ]);
+  const bookingsByKey = new Map(bookingRows.map((r) => [String(r._id), r.count]));
+
+  const rows = candidates.map((v) => ({
+    _id: v._id,
+    completion: Number(v.verification?.completionPercent) || 0,
+    locations: countServedLocations(v.serviceAreas),
+    bookings: (bookingsByKey.get(String(v._id)) || 0) + (v.id ? bookingsByKey.get(String(v.id)) || 0 : 0),
+    rating: v.rating || 0,
+    reviews: v.reviewsCount || 0,
+    createdAt: new Date(v.createdAt || 0).getTime(),
+  }));
+  const max = (key) => Math.max(1, ...rows.map((r) => r[key]));
+  const [maxCompletion, maxLocations, maxBookings] = [max("completion"), max("locations"), max("bookings")];
+  for (const r of rows) {
+    r.score =
+      RANK_WEIGHTS.completion * (r.completion / maxCompletion) +
+      RANK_WEIGHTS.locations * (r.locations / maxLocations) +
+      RANK_WEIGHTS.bookings * (r.bookings / maxBookings);
+  }
+  rows.sort(
+    (a, b) => b.score - a.score || b.rating - a.rating || b.reviews - a.reviews || b.createdAt - a.createdAt
+  );
+
+  const pageIds = rows.slice((page - 1) * limit, page * limit).map((r) => r._id);
+  const docs = await Vendor.find({ _id: { $in: pageIds } })
+    .select(PUBLIC_VENDOR_FIELDS)
+    .lean();
+  const byId = new Map(docs.map((d) => [String(d._id), d]));
+  return { vendors: pageIds.map((id) => byId.get(String(id))).filter(Boolean), total };
+}
+
+/**
  * @desc Browse/search active (non-deactivated) vendors by type, event
  * category, and city.
  */
@@ -1608,15 +1743,21 @@ export const browseVendors = async (req, res) => {
       newest: { createdAt: -1 },
     };
 
-    const [vendors, total] = await Promise.all([
-      Vendor.find(query)
-        .select(PUBLIC_VENDOR_FIELDS)
-        .sort(sortMap[sort] || sortMap.rating)
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      Vendor.countDocuments(query),
-    ]);
+    let vendors;
+    let total;
+    if (sort === "recommended") {
+      ({ vendors, total } = await findRankedVendors(query, page, limit));
+    } else {
+      [vendors, total] = await Promise.all([
+        Vendor.find(query)
+          .select(PUBLIC_VENDOR_FIELDS)
+          .sort(sortMap[sort] || sortMap.rating)
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .lean(),
+        Vendor.countDocuments(query),
+      ]);
+    }
 
     // A vendor's card used to show only their single self-declared
     // Vendor.vendorType, even though a vendor can have Live packages under

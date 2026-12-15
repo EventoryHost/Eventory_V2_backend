@@ -547,4 +547,29 @@ export async function computeCartQuote(cart) {
   return quote;
 }
 
+/**
+ * Priced lines for the cart items that are NOT selected for checkout. They are
+ * left out of the quote (and its totals), but the cart page still shows each
+ * one's price, and it must be the same figure it shows once the item is
+ * selected (package + add-ons + GST + service fee) rather than the bare package
+ * price. Each line is priced on its own, so the figures don't depend on
+ * what else is selected.
+ */
+export async function computeUnselectedCartLines(cart) {
+  const items = await CartItem.find({ cartId: cart._id, selectedForCheckout: { $ne: true } }).lean();
+  if (items.length === 0) return [];
+  const lines = items.map((item) => ({
+    lineId: item._id,
+    vendorId: item.vendorId,
+    packageId: item.packageId,
+    quantity: item.quantity,
+    selectedAddOns: item.selectedAddOns,
+    selectedItems: item.selectedItems,
+    eventDetails: item.eventDetails,
+    packageSnapshot: item.packageSnapshot,
+  }));
+  const quote = await computeQuoteForLines(lines, 0, { customerId: cart.customerId });
+  return quote?.lines ?? [];
+}
+
 export default computeCartQuote;

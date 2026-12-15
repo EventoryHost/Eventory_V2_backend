@@ -10,6 +10,9 @@ import {
   acceptProposal,
   addCustomizeRequests,
   addDayRequest,
+  previewCustomerLmc,
+  submitCustomerLmc,
+  acceptCustomerLmc,
 } from "../controllers/customerBookingController.js";
 import { protectCustomer } from "../middlewares/customerAuth.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
@@ -17,6 +20,8 @@ import {
   bookingsQuerySchema,
   addCustomizeRequestsSchema,
   addDayRequestSchema,
+  customerLmcPreviewSchema,
+  customerLmcSubmitSchema,
 } from "../validators/customerBookingValidators.js";
 import { getBookingReview, submitBookingReview } from "../controllers/customerReviewController.js";
 import { approveChargeAsCustomer } from "../controllers/extraChargeController.js";
@@ -151,6 +156,9 @@ router.post("/:bookingId/cancel", protectCustomer, cancelBooking);
  *       200: { description: "{ cancellable, terms: { policy, paid, refund, charges, teamDecides, freeUntil, freeNow, noRefundFrom, selfCancelUntil, canSelfCancel }, refund }" }
  */
 router.get("/:bookingId/cancellation-preview", protectCustomer, getCancellationPreview);
+router.post("/:bookingId/lmc/preview", protectCustomer, validateRequest(customerLmcPreviewSchema), previewCustomerLmc);
+router.post("/:bookingId/lmc", protectCustomer, validateRequest(customerLmcSubmitSchema), submitCustomerLmc);
+router.post("/:bookingId/lmc/:lmcId/accept", protectCustomer, acceptCustomerLmc);
 
 /**
  * @swagger
