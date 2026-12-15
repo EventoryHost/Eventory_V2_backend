@@ -70,7 +70,7 @@ export const browseVendorsQuerySchema = z.object({
   vendorType: z.string().trim().min(1).max(60).optional(),
   eventCategory: z.string().trim().min(1).max(100).optional(),
   city: z.string().trim().min(1).max(100).optional(),
-  sort: z.enum(["rating", "newest"]).default("rating"),
+  sort: z.enum(["recommended", "rating", "newest"]).default("recommended"),
   ...paginationFields,
 });
 
