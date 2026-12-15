@@ -450,6 +450,14 @@ export const browsePackages = async (req, res) => {
     );
 
     packages.forEach(normalizePackagePricing);
+    // With an event date, every card shows the price for THAT date (weekend /
+    // custom-date / date-range pricing) — same preview the PDP uses.
+    if (date) {
+      packages.forEach((pkg) => {
+        const preview = computePricingPreview(pkg, { date });
+        if (preview.subtotal != null) pkg.dateBasePrice = preview.subtotal;
+      });
+    }
     await attachVariantCounts(packages);
 
     return res.status(200).json({
