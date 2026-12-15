@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import Package from "./Package.js";
 import djArtistStep2Schema from "./schemas/djArtistStep2Schema.js";
 import policySchema from "./schemas/policySchema.js";
+import { PackagePolicyProfileSchema } from "./schemas/policyV2Schemas.js";
 
 const DJArtistPackage = Package.discriminator(
   "DJArtist",
@@ -109,6 +110,7 @@ const DJArtistPackage = Package.discriminator(
       cancellationPolicy: policySchema,
       lastMinutePolicy: policySchema,
       generalPolicies: [policySchema],
+      policyProfile: { type: PackagePolicyProfileSchema, default: null },
 
       // DJ Specific
       overtimeCharges: {

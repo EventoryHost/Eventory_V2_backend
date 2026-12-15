@@ -21,6 +21,23 @@ import { priceLine } from "./pricingEngine.js";
  * switched off, and CPCI is tested on the best-case Advance price.
  */
 
+/** The figures of one best-case price that explain a review result. */
+function priceSummary(r) {
+  if (!r?.serviceFee) return null;
+  return {
+    customerPrice: r.customer.displayPrice,
+    vendorPrice: r.customer.vendorService,
+    serviceFee: r.serviceFee.taxableFee,
+    serviceFeeInclGst: Math.round((r.serviceFee.taxableFee + r.serviceFee.gstOnFee) * 100) / 100,
+    commercialFee: r.serviceFee.commercialFee,
+    economicFloor: r.serviceFee.economicFloor,
+    modeCeilingFee: Number.isFinite(r.serviceFee.modeCeilingFee) ? r.serviceFee.modeCeilingFee : null,
+    ceilingBreach: r.serviceFee.ceilingBreach,
+    mrer: r.mrer,
+    cpci: r.cpci,
+  };
+}
+
 export function evaluatePublication({ vendor, counters, demand: knownDemand, pkg }, rules = RULES_V1) {
   const reasons = [];
 
@@ -100,8 +117,10 @@ export function evaluatePublication({ vendor, counters, demand: knownDemand, pkg
   const feasible = {};
   const warnings = baseline.marketMedian ? [] : ["NO_MARKET_BENCHMARK"];
   let bestCase = null;
+  const probes = {};
   for (const mode of fixedModes) {
     const result = probe(mode, "COMMISSION");
+    probes[mode] = result;
     feasible[mode] = !result.serviceFee?.ceilingBreach;
     if (!bestCase || mode === "ADVANCE_PAY_BOOK") bestCase = result;
     if (feasible[mode] && vendor.monetizationModel === "TRIAL" && probe(mode, "TRIAL").serviceFee?.ceilingBreach) {
@@ -110,6 +129,11 @@ export function evaluatePublication({ vendor, counters, demand: knownDemand, pkg
   }
   snapshot.fixedModeFeasible = feasible;
   if (bestCase && baseline.marketMedian) snapshot.bestCaseCpci = bestCase.cpci;
+  // The numbers behind the decision, per fixed mode, so a block can be
+  // explained to the EM (diagnosisEngine.js) instead of shown as a bare code.
+  snapshot.bestCasePrices = Object.fromEntries(
+    Object.entries(probes).map(([mode, r]) => [mode, priceSummary(r)]),
+  );
 
   if (pciResult.band === "WEAK") reasons.push("WEAK_PCI");
   if (baseline.marketMedian && bestCase?.cpci.band === "REVIEW_REQUIRED") reasons.push("CPCI_ABOVE_LIMIT");

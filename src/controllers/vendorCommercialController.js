@@ -1,6 +1,9 @@
 import Package from "../models/Package.js";
 import { getActiveRules } from "../services/commercial/ruleSetService.js";
 import { loadVendor } from "../services/commercial/commercialService.js";
+import { POLICY_RULES_V1 } from "../services/policy/policyRules.v1.js";
+import { getCommitmentDefinitions } from "../services/policy/commitmentService.js";
+import { getMilestoneCatalog } from "../services/policy/fulfilmentMilestoneService.js";
 
 /**
  * @desc    The vendor's own commercial terms (replaces the commercial CSVs the
@@ -59,5 +62,45 @@ export const getVendorCommercialTerms = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to load commercial terms", error: error.message });
+  }
+};
+
+/**
+ * @desc Returns V2 Cancellation F/M/S descriptions, R0-R5 vendor return rules
+ *       (100% verified Commitment Floor + 75% residual split), min/max cancellation
+ *       & LMC rates, C0-C5 stages, and Before-Event / On-Event-Day milestones
+ *       tailored to this vendor's type.
+ * @route GET /api/vendors/:id/policy-rules
+ */
+export const getVendorPolicyRules = async (req, res) => {
+  try {
+    const vendor = await loadVendor(req.params.id);
+    if (!vendor) return res.status(404).json({ status: "FAILED", message: "Vendor not found" });
+    const rules = await getActiveRules();
+    const v2 = rules.v2Policy || POLICY_RULES_V1;
+    const vendorType = vendor.vendorType || "Decorator";
+
+    return res.status(200).json({
+      status: "SUCCESS",
+      policyVersion: v2.version || "POL-1.0",
+      vendorType,
+      fmsClasses: v2.fmsClasses,
+      fmsMatrix: v2.fmsMatrix,
+      rebookability: v2.rebookability,
+      vendorReturnRule: {
+        commitmentFloorSharePct: 100,
+        residualVendorSharePct: Math.round((v2.residualSplit?.vendorShare ?? 0.75) * 100),
+        residualEventorySharePct: Math.round((v2.residualSplit?.eventoryShare ?? 0.25) * 100),
+        commissionDeductedFromCancellation: false,
+      },
+      lmcRates: v2.lmc?.classes,
+      lmcMaxPctCap: Math.round((v2.lmc?.maxPctOfAffectedValue ?? 0.1) * 100),
+      serviceProfile: v2.serviceProfiles?.[v2.defaultProfileByVendorType?.[vendorType]] || null,
+      commitmentStages: getCommitmentDefinitions(vendorType, rules),
+      fulfilmentMilestones: getMilestoneCatalog(vendorType, rules),
+      failureSeverities: v2.failureAndReplacement?.severityDescriptions,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to load policy rules", error: error.message });
   }
 };

@@ -1,10 +1,13 @@
 import mongoose from "mongoose";
+import { customerChargeView } from "../services/extraChargeService.js";
 import Vendor from "../models/Vendor.js";
 import Booking, {
   PRE_ACCEPTANCE_STATUSES,
   TERMINAL_STATUSES,
   eventDayStarted,
+  eventGroupFilter,
   isEventDay,
+  isFullyPaid,
   slotOccupyingFilter,
 } from "../models/Booking.js";
 import Package from "../models/Package.js";
@@ -13,11 +16,20 @@ import { releaseSlotIfUnused } from "../utils/releaseSlot.js";
 import { parseSlotRange } from "../utils/packageAvailability.js";
 import { utcDayRange } from "../utils/dateRange.js";
 import { syncPackageBooked } from "./bookingController.js";
-import { getOrCreateInvoiceForBooking, renderInvoicePdf } from "../services/invoiceService.js";
+import { getOrCreateFinalInvoice, getOrCreateInvoiceForBooking, renderFinalInvoicePdf, renderInvoicePdf } from "../services/invoiceService.js";
 import { withPricingBreakdown } from "../utils/pricingBreakdown.js";
 import { round2 } from "../utils/money.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
 import { cancellationTerms } from "../utils/cancellationTerms.js";
+import { getActiveRules } from "../services/commercial/ruleSetService.js";
+import { evaluateLmc } from "../services/policy/lmcEngine.js";
+import {
+  previewBookingCancellation,
+  recordCancellationLedgers,
+  resolveBookingPolicyProfile,
+  getLatestAcceptedRevision,
+  createLmcRequestOnBooking,
+} from "../services/policy/bookingPolicyService.js";
 import { notifyBookingCancelled } from "../services/chatSlackNotifier.js";
 import customerWhatsApp from "../services/customerWhatsAppEvents.js";
 import {
@@ -227,6 +239,109 @@ export const getBookings = async (req, res) => {
 };
 
 /**
+ * Everything the customer's booking detail shows for one booking, from its
+ * stored (lean) document. Shared by GET /:bookingId and GET /:bookingId/group
+ * so both return the identical shape.
+ */
+async function buildBookingDetail(stored) {
+  const booking = withNegotiationDefaults(stored);
+  // Event-day extra charges, as the customer sees them: no audit trail,
+  // admin notes or actor ids (extraChargeService.customerChargeView).
+  booking.extraCharges = (stored.extraCharges || []).map((c) => customerChargeView(stored, c));
+
+  // Same vendorId String/ObjectId mismatch as getBookings above — .populate()
+  // here 500s every booking detail page whose vendorId holds a "VEN..."
+  // business-id string. Resolved through the shared fallback instead,
+  // assigned back onto the same field so the response shape is unchanged.
+  booking.vendorId = (await resolveVendorForPackage(booking.vendorId)) || null;
+
+  // Price breakdown — REWRITTEN 2026-08-27: Booking.js's ChargeSchema/
+  // charges[] is gone vendor-side (prod merge), replaced by a `pricing`
+  // object (cumulative additions/deductions + a tax rate). Reuses the
+  // vendor's own utils/pricingBreakdown.js (withPricingBreakdown) rather
+  // than re-deriving the math here, then reshapes it into the SAME
+  // response fields this endpoint already returned (charges[]/subtotal/
+  // taxAmount/discountAmount/...) so nothing downstream of this response
+  // needs to change. A synthesized charges[] display array is built from
+  // the breakdown's rows purely for that shape compatibility — it is
+  // never stored, just rendered here.
+  const { pricingBreakdown } = withPricingBreakdown(booking);
+  const discountRow = pricingBreakdown.deductions.find((d) => d.key === "discountAllowed");
+  const charges = [
+    { label: booking.packageSnapshot?.name || "Package", amount: pricingBreakdown.originalPackagePrice, type: "Base" },
+    ...pricingBreakdown.additions.map((a) => ({ label: a.label, amount: a.amount, type: "Fee" })),
+    ...pricingBreakdown.deductions.filter((d) => d.key !== "discountAllowed").map((d) => ({ label: d.label, amount: d.amount, type: "Fee" })),
+    // Only show a tax row when GST actually applies (the vendor set a
+    // rate) — no "Taxes (0% GST): ₹0" clutter on a GST-free package. Same
+    // as invoiceService.js's own `if (invoice.taxAmount)` guard.
+    ...(pricingBreakdown.tax.amount ? [{ label: pricingBreakdown.tax.label, amount: pricingBreakdown.tax.amount, type: "Tax" }] : []),
+  ];
+  // Convenience fee (platform fee) — a real amount frozen onto the
+  // Booking at creation (from the checkout quote). It is NOT folded
+  // into booking.totalAmount (which is the per-line package+addons+GST
+  // figure, matching paymentMilestones); it's a separate line, so
+  // grandTotal below is the true "what the customer owes in full". null
+  // when the checkout quote couldn't compute one.
+  const convenienceFee = booking.convenienceFee ?? null;
+  const grandTotal = round2((booking.totalAmount || 0) + (convenienceFee || 0));
+
+  const priceBreakdown = {
+    charges,
+    subtotal: pricingBreakdown.subtotal,
+    taxAmount: pricingBreakdown.tax.amount,
+    discountAmount: discountRow ? Math.abs(discountRow.amount) : 0,
+    convenienceFee,
+    convenienceFeeBreakdown: booking.convenienceFeeBreakdown ?? null,
+    totalAmount: booking.totalAmount,
+    grandTotal,
+    totalReceived: booking.totalReceived,
+    amountDue: Math.max(0, grandTotal - (booking.totalReceived || 0)),
+  };
+
+  // Payment timeline — Booking.paymentMilestones already carries
+  // status/receivedDate per milestone (Step 19); just ordered
+  // chronologically for display (nulls — a non-numeric vendor dueDays
+  // label, see Step 14 — sort last rather than first).
+  const paymentTimeline = [...(booking.paymentMilestones || [])].sort((a, b) => {
+    if (!a.dueDate) return 1;
+    if (!b.dueDate) return -1;
+    return new Date(a.dueDate) - new Date(b.dueDate);
+  });
+
+  // Cancellation policy — fetched LIVE from the current Package, not a
+  // locked snapshot (Booking.packageSnapshot doesn't capture policy
+  // fields — only Step 19's original scope of name/price/image/
+  // vendorType/variantType). FLAGGED: if the vendor edits their policy
+  // after this booking was made, this shows the CURRENT policy, not
+  // necessarily what applied when the customer actually booked. Not
+  // retrofitted into Step 19 without confirming that's wanted — a real,
+  // known limitation, not silently glossed over.
+  const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
+
+  // EM contact — genuinely blocked, not guessed at. See info.txt PART 5
+  // Flag #2: no EM/Admin model or em_owner-style field exists anywhere
+  // in this codebase (Booking.js has no such field), and whether an
+  // EM/Admin portal already exists elsewhere is still an open question.
+  const emContact = {
+    available: false,
+    note: "No EM/Admin system exists in this codebase yet (see info.txt PART 5 Flag #2) — nothing real to surface here rather than a fabricated contact.",
+  };
+
+  return {
+    booking,
+    priceBreakdown,
+    // The keyed rows behind charges[] above (originalPackagePrice,
+    // itemsAdded/addonsAdded, itemsRemoved/addonsRemoved, discountAllowed,
+    // tax) — the Review Proposal screen labels each one individually,
+    // which the flattened charges[] can't express.
+    pricingBreakdown,
+    paymentTimeline,
+    cancellationPolicy,
+    emContact,
+  };
+}
+
+/**
  * @desc Expanded booking detail — Phase 5 Step 21. Ownership-scoped (a
  * booking that exists but belongs to another customer 404s, same as
  * everywhere else in this codebase — never leaks existence). Accepts
@@ -242,101 +357,54 @@ export const getBookingDetail = async (req, res) => {
 
     const stored = await Booking.findOne(query).lean();
     if (!stored) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
-    const booking = withNegotiationDefaults(stored);
-
-    // Same vendorId String/ObjectId mismatch as getBookings above — .populate()
-    // here 500s every booking detail page whose vendorId holds a "VEN..."
-    // business-id string. Resolved through the shared fallback instead,
-    // assigned back onto the same field so the response shape is unchanged.
-    booking.vendorId = (await resolveVendorForPackage(booking.vendorId)) || null;
-
-    // Price breakdown — REWRITTEN 2026-08-27: Booking.js's ChargeSchema/
-    // charges[] is gone vendor-side (prod merge), replaced by a `pricing`
-    // object (cumulative additions/deductions + a tax rate). Reuses the
-    // vendor's own utils/pricingBreakdown.js (withPricingBreakdown) rather
-    // than re-deriving the math here, then reshapes it into the SAME
-    // response fields this endpoint already returned (charges[]/subtotal/
-    // taxAmount/discountAmount/...) so nothing downstream of this response
-    // needs to change. A synthesized charges[] display array is built from
-    // the breakdown's rows purely for that shape compatibility — it is
-    // never stored, just rendered here.
-    const { pricingBreakdown } = withPricingBreakdown(booking);
-    const discountRow = pricingBreakdown.deductions.find((d) => d.key === "discountAllowed");
-    const charges = [
-      { label: booking.packageSnapshot?.name || "Package", amount: pricingBreakdown.originalPackagePrice, type: "Base" },
-      ...pricingBreakdown.additions.map((a) => ({ label: a.label, amount: a.amount, type: "Fee" })),
-      ...pricingBreakdown.deductions.filter((d) => d.key !== "discountAllowed").map((d) => ({ label: d.label, amount: d.amount, type: "Fee" })),
-      // Only show a tax row when GST actually applies (the vendor set a
-      // rate) — no "Taxes (0% GST): ₹0" clutter on a GST-free package. Same
-      // as invoiceService.js's own `if (invoice.taxAmount)` guard.
-      ...(pricingBreakdown.tax.amount ? [{ label: pricingBreakdown.tax.label, amount: pricingBreakdown.tax.amount, type: "Tax" }] : []),
-    ];
-    // Convenience fee (platform fee) — a real amount frozen onto the
-    // Booking at creation (from the checkout quote). It is NOT folded
-    // into booking.totalAmount (which is the per-line package+addons+GST
-    // figure, matching paymentMilestones); it's a separate line, so
-    // grandTotal below is the true "what the customer owes in full". null
-    // when the checkout quote couldn't compute one.
-    const convenienceFee = booking.convenienceFee ?? null;
-    const grandTotal = round2((booking.totalAmount || 0) + (convenienceFee || 0));
-
-    const priceBreakdown = {
-      charges,
-      subtotal: pricingBreakdown.subtotal,
-      taxAmount: pricingBreakdown.tax.amount,
-      discountAmount: discountRow ? Math.abs(discountRow.amount) : 0,
-      convenienceFee,
-      convenienceFeeBreakdown: booking.convenienceFeeBreakdown ?? null,
-      totalAmount: booking.totalAmount,
-      grandTotal,
-      totalReceived: booking.totalReceived,
-      amountDue: Math.max(0, grandTotal - (booking.totalReceived || 0)),
-    };
-
-    // Payment timeline — Booking.paymentMilestones already carries
-    // status/receivedDate per milestone (Step 19); just ordered
-    // chronologically for display (nulls — a non-numeric vendor dueDays
-    // label, see Step 14 — sort last rather than first).
-    const paymentTimeline = [...(booking.paymentMilestones || [])].sort((a, b) => {
-      if (!a.dueDate) return 1;
-      if (!b.dueDate) return -1;
-      return new Date(a.dueDate) - new Date(b.dueDate);
-    });
-
-    // Cancellation policy — fetched LIVE from the current Package, not a
-    // locked snapshot (Booking.packageSnapshot doesn't capture policy
-    // fields — only Step 19's original scope of name/price/image/
-    // vendorType/variantType). FLAGGED: if the vendor edits their policy
-    // after this booking was made, this shows the CURRENT policy, not
-    // necessarily what applied when the customer actually booked. Not
-    // retrofitted into Step 19 without confirming that's wanted — a real,
-    // known limitation, not silently glossed over.
-    const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
-
-    // EM contact — genuinely blocked, not guessed at. See info.txt PART 5
-    // Flag #2: no EM/Admin model or em_owner-style field exists anywhere
-    // in this codebase (Booking.js has no such field), and whether an
-    // EM/Admin portal already exists elsewhere is still an open question.
-    const emContact = {
-      available: false,
-      note: "No EM/Admin system exists in this codebase yet (see info.txt PART 5 Flag #2) — nothing real to surface here rather than a fabricated contact.",
-    };
-
-    return res.status(200).json({
-      status: "SUCCESS",
-      booking,
-      priceBreakdown,
-      // The keyed rows behind charges[] above (originalPackagePrice,
-      // itemsAdded/addonsAdded, itemsRemoved/addonsRemoved, discountAllowed,
-      // tax) — the Review Proposal screen labels each one individually,
-      // which the flattened charges[] can't express.
-      pricingBreakdown,
-      paymentTimeline,
-      cancellationPolicy,
-      emContact,
-    });
+    const detail = await buildBookingDetail(stored);
+    return res.status(200).json({ status: "SUCCESS", ...detail });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to fetch booking detail", error: error.message });
+  }
+};
+
+// One event can't sensibly hold more vendors than this; it also caps the
+// work of one request (each booking's detail reads its package's policy).
+const MAX_GROUP_BOOKINGS = 50;
+
+/**
+ * @desc Every booking in the opened booking's event group (see
+ * Booking.eventGroupId / eventGroupFilter), each in the same shape as
+ * GET /:bookingId — what the Booking Details page renders as one event.
+ * The opened booking is always included and listed first; the rest follow
+ * by event date then creation. Ownership-scoped like every route here.
+ * @route GET /api/customer/bookings/:bookingId/group
+ */
+export const getBookingGroup = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+
+    const focal = await Booking.findOne(query).lean();
+    if (!focal) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+
+    const siblings = await Booking.find({
+      ...eventGroupFilter(focal),
+      // eventGroupFilter scopes by the focal booking's own customerId, which
+      // the lookup above already proved is this customer — restated anyway
+      // so a future change to the filter can never widen this endpoint.
+      customerId: req.customer._id,
+      _id: { $ne: focal._id },
+    })
+      .sort({ eventDate: 1, createdAt: 1 })
+      .limit(MAX_GROUP_BOOKINGS - 1)
+      .lean();
+
+    const bookings = await Promise.all([focal, ...siblings].map(buildBookingDetail));
+    return res.status(200).json({
+      status: "SUCCESS",
+      eventGroupId: focal.eventGroupId ?? null,
+      focalBookingId: focal.bookingId,
+      bookings,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to fetch this event's bookings", error: error.message });
   }
 };
 
@@ -387,59 +455,100 @@ export const cancelBooking = async (req, res) => {
     }
 
     const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
-    // The refund follows the package's cancellation template (see
-    // utils/cancellationTerms.js); online cancelling closes at 11:59 PM IST
-    // the day before the event.
-    const terms = cancellationTerms(booking, cancellationPolicy.cancellationPolicy);
-    if (!terms.canSelfCancel) {
-      return res.status(409).json({
-        status: "FAILED",
-        message: "Online cancellation has closed for this booking. Please contact your Event Manager.",
+    const usesV2Policy = Boolean(booking.acceptedRevisions?.length || booking.packageSnapshot?.policyProfile?.fmsClass);
+
+    let refundEstimate;
+    let terms;
+    let v2Cancellation = null;
+    const affectedLineIds = Array.isArray(req.body?.affectedLineIds) ? req.body.affectedLineIds : null;
+
+    if (usesV2Policy) {
+      const { result } = await previewBookingCancellation(booking, {
+        initiator: "CUSTOMER",
+        actualOwner: "CUSTOMER",
+        affectedLineIds,
       });
+      v2Cancellation = result;
+      const rev = booking.acceptedRevisions?.[booking.acceptedRevisions.length - 1];
+      const activeLines = (rev?.lines || []).filter((l) => l.active !== false);
+      const isPartialKeepActive =
+        affectedLineIds && affectedLineIds.length > 0 && affectedLineIds.length < activeLines.length;
+
+      if (isPartialKeepActive) {
+        // Remove cancelled lines into a new revision while leaving remaining scope active
+        const nextRevNum = (booking.currentRevisionNumber || 1) + 1;
+        const nextLines = activeLines.filter((l) => !affectedLineIds.includes(String(l.lineId)));
+        const nextServiceTotal = round2(nextLines.reduce((s, l) => s + (l.value || 0), 0));
+        booking.acceptedRevisions.push({
+          revisionNumber: nextRevNum,
+          source: "PARTIAL_CANCEL",
+          lines: nextLines,
+          vendorServiceTotal: nextServiceTotal,
+          baseServiceFeeSnapshot: rev.baseServiceFeeSnapshot,
+          acceptedLmcModifierCumulative: rev.acceptedLmcModifierCumulative,
+          totalAmountSnapshot: round2(nextServiceTotal + (rev.baseServiceFeeSnapshot || 0)),
+          acceptedAt: new Date(),
+          acceptedBy: "CUSTOMER",
+        });
+        booking.currentRevisionNumber = nextRevNum;
+        booking.totalAmount = nextServiceTotal;
+        await recordCancellationLedgers(booking, result, String(req.customer._id));
+        await booking.save();
+        return res.status(200).json({
+          status: "SUCCESS",
+          message: "Selected scope items cancelled; remaining booking scope stays active",
+          bookingId: booking.bookingId,
+          bookingStatus: booking.status,
+          partial: true,
+          cancellationRecord: booking.cancellationRecord,
+          refund: booking.refund,
+          v2Cancellation,
+        });
+      }
+
+      await recordCancellationLedgers(booking, result, String(req.customer._id));
+      refundEstimate = {
+        amount: result.customerSettlement.totalRefund,
+        serviceReceivable: result.customerSettlement.serviceReceivable,
+        note: "Calculated from V2 cancellation policy (F/M/S x Rebookability Zone & verified Commitment Floor).",
+      };
+    } else {
+      // Legacy pre-V2 booking fallback
+      terms = cancellationTerms(booking, cancellationPolicy.cancellationPolicy);
+      if (!terms.canSelfCancel) {
+        return res.status(409).json({
+          status: "FAILED",
+          message: "Online cancellation has closed for this booking. Please contact your Event Manager.",
+        });
+      }
+      refundEstimate = {
+        amount: terms.refund,
+        note: terms.teamDecides
+          ? "The team confirms the refund under the package's cancellation policy."
+          : "From the package's cancellation policy. Refunds are processed by the team.",
+      };
+      booking.refund = {
+        paid: terms.paid,
+        amount: terms.refund,
+        charges: terms.charges,
+        policy: terms.policy,
+        status: terms.teamDecides ? "team_review" : terms.refund > 0 ? "pending" : "none",
+      };
     }
-    const refundEstimate = {
-      amount: terms.refund,
-      note: terms.teamDecides
-        ? "The team confirms the refund under the package's cancellation policy."
-        : "From the package's cancellation policy. Refunds are processed by the team.",
-    };
-    // What's owed; the team moves the status along as they process it.
-    booking.refund = {
-      paid: terms.paid,
-      amount: terms.refund,
-      charges: terms.charges,
-      policy: terms.policy,
-      status: terms.teamDecides ? "team_review" : terms.refund > 0 ? "pending" : "none",
-    };
 
     booking.status = "Cancelled";
-    // cancelledAt/cancelledBy/cancellationReason are new fields on the
-    // rewritten Booking.js (2026-08-27 prod merge) — populated now that
-    // they exist; harmless no-ops on an older schema, genuinely useful on
-    // this one (backs the vendor-side status-transition trail/message card).
     booking.cancelledAt = new Date();
     booking.cancelledBy = "Customer";
-    // The vendor sees why on their booking screen.
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 500) : "";
     booking.cancellationReason = reason || null;
     await booking.save();
 
-    // Release the package's "Booked" date if this booking was holding it
-    // (added 2026-09-25). The customer cancel path previously freed
-    // nothing, so a customer-cancelled booking left its date marked
-    // "Booked" forever — the vendor's calendar kept showing the day
-    // blocked and every later customer was refused that date. Shares the
-    // vendor path's exact logic (utils/releaseSlot.js) rather than a
-    // second copy. Best-effort: a cancellation that already succeeded must
-    // not 500 because the calendar write failed.
     try {
       await releaseSlotIfUnused(booking.packageId, booking.eventDate, { excludeBookingId: booking._id });
     } catch (err) {
       console.error(`[cancelBooking] Failed to release slot for package ${booking.packageId}:`, err.message);
     }
 
-    // The team hears about it on Slack (the refund to process); the vendor
-    // in their inbox. Nothing is left for the vendor to act on.
     notifyBookingCancelled(booking).catch((err) =>
       console.error(`[cancelBooking] Slack notify failed for ${booking.bookingId}:`, err.message)
     );
@@ -460,6 +569,7 @@ export const cancelBooking = async (req, res) => {
       refundEstimate,
       refund: booking.refund,
       cancellationPolicy,
+      ...(v2Cancellation ? { v2Cancellation, cancellationRecord: booking.cancellationRecord } : {}),
     });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to cancel booking", error: error.message });
@@ -480,11 +590,24 @@ export const getCancellationPreview = async (req, res) => {
     if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
     const cancellationPolicy = await getLiveCancellationPolicy(booking.packageId);
     const terms = cancellationTerms(booking, cancellationPolicy.cancellationPolicy);
+    let v2Preview = null;
+    if (booking.acceptedRevisions?.length || booking.packageSnapshot?.policyProfile?.fmsClass) {
+      const affectedLineIds = req.query?.affectedLineIds
+        ? String(req.query.affectedLineIds).split(",").map((s) => s.trim()).filter(Boolean)
+        : null;
+      const { result } = await previewBookingCancellation(booking, {
+        initiator: "CUSTOMER",
+        actualOwner: "CUSTOMER",
+        affectedLineIds,
+      });
+      v2Preview = result;
+    }
     return res.status(200).json({
       status: "SUCCESS",
       bookingId: booking.bookingId,
-      cancellable: !TERMINAL_STATUSES.includes(booking.status) && terms.canSelfCancel,
+      cancellable: !TERMINAL_STATUSES.includes(booking.status) && (v2Preview ? true : terms.canSelfCancel),
       terms,
+      v2Preview,
       refund: booking.refund ?? null,
     });
   } catch (error) {
@@ -552,8 +675,20 @@ export const getInvoicePdf = async (req, res) => {
     }
 
     // pocName, not businessName — the customer-facing invoice must show the
-    // vendor's real name, never their business name (2026-09-14).
-    const vendor = await Vendor.findById(booking.vendorId).select("pocName city").lean();
+    // vendor's real name, never their business name (2026-09-14). vendorId
+    // holds a "VEN…" id or an _id; findById alone threw on the former.
+    const vendor = await resolveVendorForPackage(booking.vendorId, "pocName city");
+
+    // Fully paid: the FINAL invoice (package, extra charges, service fee,
+    // every payment). Before that, the provisional one, as before.
+    if (isFullyPaid(booking)) {
+      const final = await getOrCreateFinalInvoice(booking, vendor);
+      const pdf = await renderFinalInvoicePdf(final);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="invoice-${final.invoiceNumber}.pdf"`);
+      return res.status(200).send(pdf);
+    }
+
     const invoice = await getOrCreateInvoiceForBooking(booking, vendor);
     const pdfBuffer = await renderInvoicePdf(invoice, booking);
 
@@ -814,5 +949,154 @@ export const addDayRequest = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ status: "ERROR", message: "Failed to send request", error: error.message });
+  }
+};
+
+/**
+ * @desc Customer LMC preview — exposes ONLY the consolidated Eventory Service Fee
+ *       and revised total (never reveals internal "LMC convenience fee" line item).
+ * @route POST /api/customer/bookings/:bookingId/lmc/preview
+ */
+export const previewCustomerLmc = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+    const booking = await Booking.findOne(query).lean();
+    if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+
+    const rules = await getActiveRules();
+    const rev = getLatestAcceptedRevision(booking, rules);
+    const profile = resolveBookingPolicyProfile(booking, rules);
+    const siblingCount = booking.orderGroupId
+      ? await Booking.countDocuments({
+          orderGroupId: booking.orderGroupId,
+          _id: { $ne: booking._id },
+          status: { $nin: ["Cancelled", "Declined"] },
+        })
+      : 0;
+
+    const evaluation = evaluateLmc(
+      {
+        ...(req.body?.primitives || {}),
+        linkedSiblingServicesImpactedCount:
+          req.body?.primitives?.linkedSiblingServicesImpactedCount ?? (req.body?.primitives?.affectsSiblingServices ? siblingCount : 0),
+        eventAt: booking.eventDate,
+        requestedBy: "CUSTOMER",
+        serviceProfileKey: profile.serviceProfileKey,
+        vendorType: profile.vendorType,
+        freeChangeWindowDays: profile.freeChangeWindowDays,
+        lmcAffectedValue: req.body?.lmcAffectedValue || 0,
+        existingBaseServiceFee: rev.baseServiceFeeSnapshot + rev.acceptedLmcModifierCumulative,
+      },
+      rules
+    );
+
+    const deltaServiceAmount = Number(req.body?.deltaServiceAmount || 0);
+    const currentVendorTotal = rev.vendorServiceTotal ?? booking.totalAmount ?? 0;
+    const revisedVendorTotal = round2(Math.max(0, currentVendorTotal + deltaServiceAmount));
+
+    return res.status(200).json({
+      status: "SUCCESS",
+      bookingId: booking.bookingId,
+      freeChangeWindow: evaluation.freeChangeWindow.waivedByFreeWindow,
+      classificationLabel: evaluation.classification.label,
+      consolidatedServiceFee: evaluation.customerPresentation.consolidatedServiceFee,
+      revisedServiceTotal: revisedVendorTotal,
+      revisedGrandTotal: round2(revisedVendorTotal + evaluation.customerPresentation.consolidatedServiceFee),
+      requiresExplicitAcceptance: true,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to preview change", error: error.message });
+  }
+};
+
+/** @route POST /api/customer/bookings/:bookingId/lmc */
+export const submitCustomerLmc = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+    const booking = await Booking.findOne(query);
+    if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+    if (TERMINAL_STATUSES.includes(booking.status)) {
+      return res.status(409).json({ status: "FAILED", message: "Booking is in a terminal state" });
+    }
+
+    const { lmcRequest, evaluation } = await createLmcRequestOnBooking(booking, req.body || {}, "CUSTOMER");
+    await booking.save();
+
+    return res.status(201).json({
+      status: "SUCCESS",
+      message: "Change request logged for confirmation",
+      lmcRequest: {
+        lmcId: lmcRequest.lmcId,
+        summary: lmcRequest.summary,
+        status: lmcRequest.status,
+        freeChangeWindow: lmcRequest.waivedByFreeWindow,
+        consolidatedServiceFee: evaluation.customerPresentation.consolidatedServiceFee,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to submit change request", error: error.message });
+  }
+};
+
+/** @route POST /api/customer/bookings/:bookingId/lmc/:lmcId/accept */
+export const acceptCustomerLmc = async (req, res) => {
+  try {
+    const query = bookingLookupQuery(req.params.bookingId, req.customer._id);
+    if (!query) return res.status(400).json({ status: "FAILED", message: "Invalid bookingId" });
+    const booking = await Booking.findOne(query);
+    if (!booking) return res.status(404).json({ status: "FAILED", message: "Booking not found" });
+
+    const reqItem = (booking.lmcRequests || []).find((r) => r.lmcId === req.params.lmcId);
+    if (!reqItem) return res.status(404).json({ status: "FAILED", message: "Change request not found" });
+    if (reqItem.status === "ACCEPTED") {
+      return res.status(409).json({ status: "FAILED", message: "This change revision is already accepted" });
+    }
+
+    const rules = await getActiveRules();
+    const prevRev = getLatestAcceptedRevision(booking, rules);
+    const nextRevNum = (booking.currentRevisionNumber || 1) + 1;
+    const nextLmcCumulative = round2((prevRev.acceptedLmcModifierCumulative || 0) + (reqItem.internalLmcModifier || 0));
+    const revisedLines = Array.isArray(reqItem.affectedLines) && reqItem.affectedLines.length
+      ? prevRev.lines.map((l) => {
+          const patch = reqItem.affectedLines.find((p) => String(p.lineId) === String(l.lineId));
+          return patch ? { ...l.toObject?.() ?? l, ...patch } : l;
+        })
+      : prevRev.lines;
+
+    const newServiceTotal = round2(revisedLines.reduce((s, l) => s + (l.active === false ? 0 : Number(l.value || 0)), 0));
+    const newTotal = round2(newServiceTotal);
+
+    booking.acceptedRevisions.push({
+      revisionNumber: nextRevNum,
+      source: "LMC_ACCEPTED",
+      lmcRequestId: reqItem.lmcId,
+      lines: revisedLines,
+      vendorServiceTotal: newServiceTotal,
+      baseServiceFeeSnapshot: prevRev.baseServiceFeeSnapshot,
+      acceptedLmcModifierCumulative: nextLmcCumulative,
+      totalAmountSnapshot: round2(newServiceTotal + prevRev.baseServiceFeeSnapshot + nextLmcCumulative),
+      acceptedAt: new Date(),
+      acceptedBy: "CUSTOMER",
+    });
+    booking.currentRevisionNumber = nextRevNum;
+    booking.totalAmount = newTotal;
+    booking.convenienceFee = round2((prevRev.baseServiceFeeSnapshot || 0) + nextLmcCumulative);
+    reqItem.status = "ACCEPTED";
+    reqItem.customerAcceptedAt = new Date();
+    reqItem.resultingRevisionNumber = nextRevNum;
+
+    await booking.save();
+
+    return res.status(200).json({
+      status: "SUCCESS",
+      message: "Updated booking revision accepted",
+      revisionNumber: nextRevNum,
+      consolidatedServiceFee: booking.convenienceFee,
+      totalAmount: booking.totalAmount,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to accept booking revision", error: error.message });
   }
 };

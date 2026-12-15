@@ -50,6 +50,27 @@ const TransactionSchema = new mongoose.Schema(
       enum: ["Received", "Pending", "PaymentDue"],
       default: "Received",
     },
+    // Policy V2 Ledger Discrimination: keeps Unearned Advance Recovery and
+    // S1-S4 Failure Liability strictly separate in vendor ledgers.
+    entryType: {
+      type: String,
+      enum: [
+        "MILESTONE_PAYOUT",
+        "CANCELLATION_ENTITLEMENT",
+        "ADVANCE_RECOVERY",
+        "FAILURE_LIABILITY",
+        "REPLACEMENT_CREDIT",
+      ],
+      default: "MILESTONE_PAYOUT",
+      index: true,
+    },
+    direction: {
+      type: String,
+      enum: ["CREDIT", "DEBIT"],
+      default: "CREDIT",
+    },
+    caseReferenceId: { type: String, default: null },
+    settledAgainstTransactionId: { type: String, default: null },
     receivedDate: {
       type: Date,
       default: null,
@@ -73,6 +94,10 @@ const TransactionSchema = new mongoose.Schema(
     // final milestone also carries the Eventory Service Fee, which is not.
     vendorGrossAmount: { type: Number, default: null },
     pricingRuleVersion: { type: String, default: null },
+    // Set when the payment was towards an event-day extra charge
+    // (Booking.extraCharges). Those are split on their own terms and are
+    // kept out of the package's running totals — see vendorPayoutService.js.
+    extraChargeId: { type: mongoose.Schema.Types.ObjectId, default: null },
     // Cashfree Payouts transfer reference — set by the business admin
     // portal once it actually fires a transfer; null while a record is
     // still "PaymentDue".

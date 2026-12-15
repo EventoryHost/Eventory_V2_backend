@@ -7,6 +7,7 @@ import Payment from "../models/Payment.js";
 import Invoice from "../models/Invoice.js";
 import { resolveVendorForPackage, resolveVendorRefId } from "../utils/resolveVendor.js";
 import { applyPricingBreakdown, withPricingBreakdown } from "../utils/pricingBreakdown.js";
+import { approvedChargesAmount } from "../services/extraChargeService.js";
 import {
   DEFAULT_ADDITIONAL_CHARGES_LABEL,
   additionalChargesDelta,
@@ -777,6 +778,16 @@ export const updateBooking = async (req, res) => {
       if (body.pricing.additionalChargesLabel !== undefined) {
         booking.pricing.additionalChargesLabel =
           body.pricing.additionalChargesLabel || DEFAULT_ADDITIONAL_CHARGES_LABEL;
+      }
+      // Approved event-day extra charges live inside additionalCharges; an
+      // override may add to them but never cut below what the customer
+      // approved (remove a charge with its own endpoint instead).
+      const approved = approvedChargesAmount(booking);
+      if ((booking.pricing.additionalCharges || 0) < approved - 0.005) {
+        return res.status(400).json({
+          success: false,
+          message: `pricing.additionalCharges can't go below ${approved}, the approved extra charges it includes. Remove a charge with POST /api/admin/bookings/:bookingId/extra-charges/:chargeId/remove.`,
+        });
       }
       // Stamped only when a value actually moved, so resending the stored
       // pricing doesn't read as the booking having been re-priced.

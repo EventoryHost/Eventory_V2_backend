@@ -6,6 +6,7 @@ import {
   PackageReviewEventSchema,
 } from "./schemas/emActionSchema.js";
 import { PackageCommercialSchema } from "./schemas/commercialSchemas.js";
+import { PackagePolicyProfileSchema } from "./schemas/policyV2Schemas.js";
 
 /**
  * The package lifecycle.
@@ -312,6 +313,7 @@ const PackageSchema = new mongoose.Schema(
       cancellationPolicy: policySchema,
       lastMinutePolicy: policySchema,
       generalPolicies: [policySchema],
+      policyProfile: { type: PackagePolicyProfileSchema, default: null },
       lastMinuteChargesDocUrl: { type: String },
       lastMinuteChargesDescription: { type: String },
       guestTiers: [

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { PackagePolicyProfileSchema } from "./policyV2Schemas.js";
 
 /**
  * The negotiation surface shared by bookings and enquiries.
@@ -27,6 +28,7 @@ export const PackageSnapshotSchema = new mongoose.Schema(
     variantType: { type: String, immutable: true },
     gstRatePercent: { type: Number, immutable: true, default: null },
     gstInclusive: { type: Boolean, immutable: true, default: false },
+    policyProfile: { type: PackagePolicyProfileSchema, immutable: true, default: null },
     // Vendor-type-specific step-2 payload (spaces, setups, menus, items…).
     deliverables: {
       type: mongoose.Schema.Types.Mixed,
@@ -123,6 +125,11 @@ export const PaymentMilestoneSchema = new mongoose.Schema(
     dueDate: { type: Date, default: null },
     status: { type: String, enum: MILESTONE_STATUSES, default: "Pending" },
     receivedDate: { type: Date, default: null },
+    // Set on the milestone that collects one approved event-day extra charge
+    // (Booking.extraCharges, services/extraChargeService.js). Such a
+    // milestone belongs to the charge, not to the vendor's plan: replacing
+    // the plan or repricing the booking leaves it alone.
+    extraChargeId: { type: mongoose.Schema.Types.ObjectId, default: null },
   },
   { _id: true }
 );

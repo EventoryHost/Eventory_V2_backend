@@ -13,6 +13,7 @@ import {
   NEGOTIATION_MODES,
   MONETIZATION_MODELS,
   SEASON_BUCKETS,
+  EDITABLE_PACKAGE_COMMERCIAL_KEYS,
 } from "../models/schemas/commercialSchemas.js";
 import { RULES_V1 } from "../services/commercial/rules.v1.js";
 import { getActiveRules, clearRuleCache, serializeRules, reviveRules } from "../services/commercial/ruleSetService.js";
@@ -30,6 +31,17 @@ import {
 import { resolveVendorDemand, vendorDemandInputs } from "../services/commercial/commercialContextService.js";
 import { buildGroupFilter } from "../utils/packageGroup.js";
 import { ReviewTransitionError } from "../utils/reviewTransitionError.js";
+import { POLICY_RULES_V1 } from "../services/policy/policyRules.v1.js";
+import {
+  computeLeadTimeStats,
+  computeLeadTimeStatsByProfile,
+  classifyRebookabilityZone,
+} from "../services/policy/percentileService.js";
+import { evaluateCancellation } from "../services/policy/cancellationEngine.js";
+import { evaluateLmc } from "../services/policy/lmcEngine.js";
+import { evaluateFailureAndReplacement } from "../services/policy/vendorFailureEngine.js";
+import { getCommitmentDefinitions } from "../services/policy/commitmentService.js";
+import { getMilestoneCatalog } from "../services/policy/fulfilmentMilestoneService.js";
 
 /**
  * Admin control over the Commercial Engine (PRD v1.0): versioned rule sets,
@@ -257,6 +269,37 @@ export const getPackageCommercial = async (req, res) => {
     });
   } catch (error) {
     fail(res, error, "Failed to load package commercials");
+  }
+};
+
+/**
+ * POST /api/admin/commercial/packages/:packageId/preview
+ * Body: commercial values as the editor currently holds them (unsaved).
+ * Runs the package review on the stored package with those values laid on
+ * top and returns the result with its diagnosis. Writes nothing — it lets
+ * the editor show "will pass / still blocked" before the EM saves.
+ */
+export const previewPackageCommercial = async (req, res) => {
+  try {
+    const pkg = await findPackage(req.params.packageId);
+    if (!pkg) return res.status(404).json({ success: false, message: "Package not found" });
+
+    const draft = Object.fromEntries(
+      Object.entries(req.body || {}).filter(([k]) => EDITABLE_PACKAGE_COMMERCIAL_KEYS.includes(k)),
+    );
+    const evaluation = await evaluatePackage({ ...pkg, commercial: { ...(pkg.commercial || {}), ...draft } });
+    res.status(200).json({
+      success: true,
+      outcome: evaluation.outcome,
+      reasonCodes: evaluation.reasonCodes,
+      warnings: evaluation.warnings ?? [],
+      diagnosis: evaluation.diagnosis,
+      modes: evaluation.modes,
+      bestCasePrices: evaluation.snapshot?.bestCasePrices ?? null,
+      vendorId: evaluation.vendorId,
+    });
+  } catch (error) {
+    fail(res, error, "Failed to preview package commercials");
   }
 };
 
@@ -662,5 +705,220 @@ export const refreshVendorTierNow = async (req, res) => {
     res.status(200).json({ success: true, demand });
   } catch (error) {
     fail(res, error, "Failed to refresh vendor tier");
+  }
+};
+
+// ── V2 Policy Simulator & Lead-Time Percentile Analyzer ──────────────────
+
+/**
+ * POST /api/admin/commercial/simulate-policy
+ * Stateless simulator for Cancellation (75/25), LMC (U0-U3 x D0-D3),
+ * Vendor Failure (S1-S4) & Replacement Protection, and R0-R5 Zone classification.
+ */
+export const simulatePolicyEngine = async (req, res) => {
+  try {
+    const {
+      mode = "CANCELLATION",
+      cancellation = {},
+      lmc = {},
+      failure = {},
+      zone = {},
+      rules: rulesOverride,
+    } = req.body || {};
+
+    const rules = rulesOverride ? reviveRules(structuredClone(rulesOverride)) : await getActiveRules();
+    const out = {
+      success: true,
+      mode,
+      rulesSource: rulesOverride ? "OVERRIDE" : "ACTIVE",
+      policyVersion: rules.v2Policy?.version || POLICY_RULES_V1.version,
+      v2PolicySummary: {
+        fmsClasses: rules.v2Policy?.fmsClasses,
+        fmsMatrix: rules.v2Policy?.fmsMatrix,
+        residualSplit: rules.v2Policy?.residualSplit,
+        serviceFeeRetention: rules.v2Policy?.serviceFeeRetention,
+        lmcClasses: rules.v2Policy?.lmc?.classes,
+        lmcMatrix: rules.v2Policy?.lmc?.matrix,
+        bandCeilings: rules.v2Policy?.failureAndReplacement?.bandCeilings,
+        serviceProfiles: rules.v2Policy?.serviceProfiles,
+      },
+    };
+
+    if (mode === "CANCELLATION" || mode === "FULL_BUNDLE") {
+      out.cancellation = evaluateCancellation(cancellation, rules);
+    }
+    if (mode === "LMC" || mode === "FULL_BUNDLE") {
+      out.lmc = evaluateLmc(lmc, rules);
+    }
+    if (mode === "FAILURE_REPLACEMENT" || mode === "FULL_BUNDLE") {
+      out.failure = evaluateFailureAndReplacement(failure, rules);
+    }
+    if (mode === "ZONE_ONLY" || mode === "FULL_BUNDLE") {
+      out.zone = classifyRebookabilityZone(zone, rules);
+    }
+    if (cancellation.vendorType || lmc.vendorType || zone.vendorType) {
+      const vt = cancellation.vendorType || lmc.vendorType || zone.vendorType;
+      out.referenceCatalog = {
+        vendorType: vt,
+        commitmentStages: getCommitmentDefinitions(vt, rules),
+        fulfilmentMilestones: getMilestoneCatalog(vt, rules),
+      };
+    }
+
+    res.status(200).json(out);
+  } catch (error) {
+    fail(res, error, "Policy simulation failed");
+  }
+};
+
+/** GET /api/admin/commercial/percentiles — active P25/P50/P75 service profile thresholds. */
+export const getServicePercentiles = async (_req, res) => {
+  try {
+    const rules = await getActiveRules();
+    res.status(200).json({
+      success: true,
+      r4CutoffHours: rules.v2Policy?.rebookability?.r4CutoffHours ?? 24,
+      serviceProfiles: rules.v2Policy?.serviceProfiles || POLICY_RULES_V1.serviceProfiles,
+      defaultProfileByVendorType:
+        rules.v2Policy?.defaultProfileByVendorType || POLICY_RULES_V1.defaultProfileByVendorType,
+    });
+  } catch (error) {
+    fail(res, error, "Failed to load service percentiles");
+  }
+};
+
+/**
+ * POST /api/admin/commercial/percentiles/calculate
+ * Computes exact PERCENTILE.INC P25/P50/P75 across valid bookings in DB.
+ * Optionally filters by statuses / vendorType and can write results into a DRAFT rule version.
+ */
+export const calculateDbPercentiles = async (req, res) => {
+  try {
+    const {
+      statuses = ["Confirmed", "Completed"],
+      vendorType = null,
+      draftVersionToUpdate = null,
+    } = req.body || {};
+
+    const match = { eventDate: { $ne: null } };
+    if (Array.isArray(statuses) && statuses.length) match.status = { $in: statuses };
+    if (vendorType) match["packageSnapshot.vendorType"] = vendorType;
+
+    const docs = await Booking.find(match)
+      .select("createdAt eventDate packageSnapshot.vendorType packageSnapshot.policyProfile")
+      .lean();
+
+    const rules = await getActiveRules();
+    const defaultMap = rules.v2Policy?.defaultProfileByVendorType || POLICY_RULES_V1.defaultProfileByVendorType;
+
+    const rows = docs.map((d) => ({
+      bookingCreatedAt: d.createdAt,
+      eventAt: d.eventDate,
+      serviceProfileKey:
+        d.packageSnapshot?.policyProfile?.serviceProfileKey ||
+        defaultMap?.[d.packageSnapshot?.vendorType] ||
+        d.packageSnapshot?.vendorType ||
+        "general",
+      vendorType: d.packageSnapshot?.vendorType || null,
+    }));
+
+    const overall = computeLeadTimeStats(rows);
+    const byProfile = computeLeadTimeStatsByProfile(rows);
+
+    let updatedDraft = null;
+    if (draftVersionToUpdate) {
+      const draft = await CommercialRuleSet.findOne({ version: draftVersionToUpdate });
+      if (!draft) return res.status(404).json({ success: false, message: "Draft rule version not found" });
+      if (draft.status !== "DRAFT") return bad(res, "Only DRAFT rule sets can be updated");
+      const nextRules = reviveRules(structuredClone(draft.rules));
+      for (const [key, stat] of Object.entries(byProfile)) {
+        if (stat.sampleSize > 0 && stat.p25Days != null && nextRules.v2Policy.serviceProfiles[key]) {
+          nextRules.v2Policy.serviceProfiles[key] = {
+            ...nextRules.v2Policy.serviceProfiles[key],
+            p25Days: stat.p25Days,
+            p50Days: stat.p50Days,
+            p75Days: stat.p75Days,
+            sampleSize: stat.sampleSize,
+            source: "DB",
+            lastCalibratedAt: new Date().toISOString(),
+          };
+        }
+      }
+      draft.rules = serializeRules(nextRules);
+      await draft.save();
+      updatedDraft = draft.version;
+    }
+
+    res.status(200).json({
+      success: true,
+      source: "DB",
+      matchedBookings: rows.length,
+      overall,
+      byProfile,
+      updatedDraftVersion: updatedDraft,
+    });
+  } catch (error) {
+    fail(res, error, "Failed to calculate DB percentiles");
+  }
+};
+
+/**
+ * POST /api/admin/commercial/percentiles/import-csv
+ * Accepts parsed lead-time rows `{ bookingCreatedAt/booking_created_at, eventAt/event_at, leadTimeDays/lead_time_days, serviceProfileKey/vendorType }`
+ * and computes PERCENTILE.INC P25/P50/P75 with optional persistence to a DRAFT CommercialRuleSet.
+ */
+export const importPercentileCsv = async (req, res) => {
+  try {
+    const { rows = [], defaultProfileKey = null, draftVersionToUpdate = null } = req.body || {};
+    if (!Array.isArray(rows) || rows.length === 0) return bad(res, "rows array is required");
+
+    const normalized = rows.map((r) => ({
+      ...r,
+      serviceProfileKey: r.serviceProfileKey || r.service_profile_key || defaultProfileKey || r.vendorType || r.vendor_type || "custom_dataset",
+    }));
+
+    const overall = computeLeadTimeStats(normalized);
+    const byProfile = computeLeadTimeStatsByProfile(normalized);
+
+    let updatedDraft = null;
+    if (draftVersionToUpdate) {
+      const draft = await CommercialRuleSet.findOne({ version: draftVersionToUpdate });
+      if (!draft) return res.status(404).json({ success: false, message: "Draft rule version not found" });
+      if (draft.status !== "DRAFT") return bad(res, "Only DRAFT rule sets can be updated");
+      const nextRules = reviveRules(structuredClone(draft.rules));
+      for (const [key, stat] of Object.entries(byProfile)) {
+        if (stat.sampleSize > 0 && stat.p25Days != null) {
+          const existing = nextRules.v2Policy.serviceProfiles[key] || {
+            key,
+            label: key,
+            vendorType: null,
+            defaultFms: "M",
+          };
+          nextRules.v2Policy.serviceProfiles[key] = {
+            ...existing,
+            p25Days: stat.p25Days,
+            p50Days: stat.p50Days,
+            p75Days: stat.p75Days,
+            sampleSize: stat.sampleSize,
+            source: "CSV",
+            lastCalibratedAt: new Date().toISOString(),
+          };
+        }
+      }
+      draft.rules = serializeRules(nextRules);
+      await draft.save();
+      updatedDraft = draft.version;
+    }
+
+    res.status(200).json({
+      success: true,
+      source: "CSV",
+      rowCount: normalized.length,
+      overall,
+      byProfile,
+      updatedDraftVersion: updatedDraft,
+    });
+  } catch (error) {
+    fail(res, error, "Failed to compute CSV percentiles");
   }
 };

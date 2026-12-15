@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Booking, {
+  EXTRA_CHARGE_OPEN_STATUSES,
   PRE_ACCEPTANCE_STATUSES,
   TERMINAL_STATUSES,
   eventDayStarted,
@@ -16,6 +17,15 @@ import { applyCustomAddOns } from "../utils/customAddOns.js";
 import { raiseBookingIssue } from "../services/bookingIssueService.js";
 import { resolveVendorActions } from "../services/vendorNotificationService.js";
 import customerWhatsApp from "../services/customerWhatsAppEvents.js";
+import { getActiveRules } from "../services/commercial/ruleSetService.js";
+import {
+  applyCommitmentEventToBooking,
+  applyFulfilmentMilestoneToBooking,
+  initializeBookingPolicyState,
+  previewBookingCancellation,
+  recordCancellationLedgers,
+  recordFailureAndReplacementLedgers,
+} from "../services/policy/bookingPolicyService.js";
 import { BOOKING_RESPONSE_TYPES } from "../constants/vendorNotificationTypes.js";
 import {
   applyPricingBreakdown,
@@ -306,6 +316,7 @@ export const createBooking = async (req, res) => {
       ? req.body.paymentMilestones
       : milestonesFromPackage(pkg, breakdown.finalAmount);
     syncTotalReceived(booking);
+    initializeBookingPolicyState(booking, await getActiveRules(), { accepted: false });
     await booking.save();
 
     return res.status(201).json({
@@ -428,6 +439,20 @@ export const acceptBooking = async (req, res) => {
 
     booking.status = "Confirmed";
     booking.confirmedAt = booking.confirmedAt || new Date();
+    if (!booking.commitmentState?.currentState || booking.commitmentState.currentState === "C0") {
+      applyCommitmentEventToBooking(booking, {
+        eventType: "BOOKING_CONFIRMED",
+        costCategory: "NONE",
+        actorRole: "VENDOR",
+        actorId: booking.vendorId,
+        notes: "Vendor accepted booking",
+      });
+    }
+    await applyFulfilmentMilestoneToBooking(booking, {
+      key: "BOOKING_CONFIRMED",
+      actorRole: "VENDOR",
+      notes: "Booking accepted by vendor",
+    });
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId, BOOKING_RESPONSE_TYPES);
     customerWhatsApp.bookingStatusChanged(booking);
@@ -493,22 +518,30 @@ export const cancelBooking = async (req, res) => {
       });
     }
 
+    const cancelledByVendor = req.body?.cancelledBy !== "Customer";
     booking.status = "Cancelled";
     booking.cancelledAt = new Date();
-    booking.cancelledBy =
-      req.body?.cancelledBy === "Customer" ? "Customer" : "Vendor";
+    booking.cancelledBy = cancelledByVendor ? "Vendor" : "Customer";
     booking.cancellationReason = req.body?.reason?.trim() || null;
+
+    if (booking.acceptedRevisions?.length || booking.packageSnapshot?.policyProfile?.fmsClass) {
+      const actualOwner = cancelledByVendor ? "VENDOR" : "CUSTOMER";
+      const initiator = cancelledByVendor ? "VENDOR" : "CUSTOMER";
+      const { result } = await previewBookingCancellation(booking, { initiator, actualOwner });
+      await recordCancellationLedgers(booking, result, booking.vendorId);
+      if (cancelledByVendor) {
+        await recordFailureAndReplacementLedgers(booking, {
+          explicitSeverity: req.body?.failureSeverity,
+          replacementRequired: req.body?.replacementRequired !== false,
+          isNoShowOrAbandoned: Boolean(req.body?.isNoShowOrAbandoned),
+        });
+      }
+    }
+
     await booking.save();
     resolveVendorActions(booking.vendorId, booking.bookingId);
     customerWhatsApp.bookingCancelled(booking);
 
-    // Unconditional as of 2026-09-25 — this used to be gated on
-    // `previousStatus === "Confirmed"`, on the assumption that only an
-    // accepted booking could ever hold a calendar entry. Releasing is
-    // idempotent and now self-guards (it only downgrades an actual
-    // "Booked" entry, and only once no other live booking still needs the
-    // date), so gating it bought nothing and risked stranding a date as
-    // permanently "Booked" whenever an entry existed for any other reason.
     await releaseSlotIfUnused(booking.packageId, booking.eventDate, { excludeBookingId: booking._id });
 
     return res.status(200).json({
@@ -518,6 +551,43 @@ export const cancelBooking = async (req, res) => {
     });
   } catch (error) {
     return failed(res, "Failed to cancel booking", error);
+  }
+};
+
+/**
+ * @desc  Vendor submits a factual operational commitment event (C0->C5 & cost proof)
+ * @route POST /api/bookings/:bookingId/commitment-events
+ */
+export const submitCommitmentEvent = async (req, res) => {
+  try {
+    const booking = await findBooking(req.params.bookingId);
+    if (!booking) return notFound(res, "Booking not found");
+    if (TERMINAL_STATUSES.includes(booking.status)) {
+      return res.status(409).json({ status: "FAILED", message: `Cannot log commitment event on ${booking.status} booking.` });
+    }
+    const { eventType, bookingLineId, amount, costCategory, evidence, notes } = req.body || {};
+    if (!eventType) {
+      return res.status(400).json({ status: "FAILED", message: "eventType is required" });
+    }
+    const event = applyCommitmentEventToBooking(booking, {
+      eventType,
+      bookingLineId: bookingLineId || "base",
+      amount: amount || 0,
+      costCategory: costCategory || "NONE",
+      evidence: evidence || [],
+      notes: notes || null,
+      actorRole: "VENDOR",
+      actorId: booking.vendorId,
+    });
+    await booking.save();
+    return res.status(201).json({
+      status: "SUCCESS",
+      message: "Commitment event recorded",
+      event,
+      commitmentState: booking.commitmentState,
+    });
+  } catch (error) {
+    return failed(res, "Failed to record commitment event", error);
   }
 };
 
@@ -706,6 +776,20 @@ export const updateBooking = async (req, res) => {
       proposalChanged = true;
     }
 
+    // Extra charges reach the customer one at a time, for their approval
+    // (POST /api/bookings/:bookingId/extra-charges): the vendor can no
+    // longer move the cumulative figure directly. Unchanged values (a client
+    // echoing the pricing back) are fine.
+    if (
+      pricing?.additionalCharges !== undefined &&
+      Math.round((Number(pricing.additionalCharges) || 0) * 100) !==
+        Math.round((booking.pricing?.additionalCharges || 0) * 100)
+    ) {
+      return invalid(res, [
+        "additionalCharges can't be edited directly. Raise each extra charge with POST /api/bookings/:bookingId/extra-charges so the customer can approve it.",
+      ]);
+    }
+
     // Read before the plan or the price moves — see unattributedReceived and
     // scheduleExtra.
     const unattributed = unattributedReceived(booking);
@@ -739,14 +823,24 @@ export const updateBooking = async (req, res) => {
       // payment with nothing to credit.
       const unpaidById = new Map(
         booking.paymentMilestones
-          .filter((m) => m.status !== "Received")
+          .filter((m) => m.status !== "Received" && !m.extraChargeId)
           .map((m) => [String(m._id), m])
       );
+      // An approved extra charge's unpaid milestone belongs to the charge:
+      // it stays exactly as it is, and the copy a client sends back (by id,
+      // or by title — the vendor app sends no ids) is ignored.
+      const chargeMilestones = booking.paymentMilestones.filter(
+        (m) => m.status !== "Received" && m.extraChargeId
+      );
+      const chargeIds = new Set(chargeMilestones.map((m) => String(m._id)));
+      const chargeTitles = new Set(chargeMilestones.map((m) => m.title.trim().toLowerCase()));
 
       booking.paymentMilestones = [
         ...received.map((m) => m.toObject()),
+        ...chargeMilestones.map((m) => m.toObject()),
         ...paymentMilestones
           .filter((m) => !receivedTitles.includes(m.title.trim().toLowerCase()))
+          .filter((m) => !(m.id && chargeIds.has(String(m.id))) && !chargeTitles.has(m.title.trim().toLowerCase()))
           .map((m) => {
             const previous = m.id ? unpaidById.get(String(m.id)) : null;
             return {
@@ -901,6 +995,14 @@ export const completeBooking = async (req, res) => {
         message: `Answer the customer's requests before completing the booking (${pending} still pending).`,
       });
     }
+    const openCharges = (booking.extraCharges || []).filter((c) => EXTRA_CHARGE_OPEN_STATUSES.includes(c.status));
+    if (openCharges.length) {
+      return res.status(409).json({
+        status: "FAILED",
+        code: "CHARGES_OPEN",
+        message: `The customer hasn't settled ${openCharges.length === 1 ? "an extra charge" : `${openCharges.length} extra charges`} yet. Withdraw ${openCharges.length === 1 ? "it" : "them"} or wait for the customer and Eventory.`,
+      });
+    }
     if (!isFullyPaid(booking)) {
       return res.status(409).json({
         status: "FAILED",
@@ -1012,11 +1114,21 @@ export const updatePaymentMilestones = async (req, res) => {
     );
     const receivedIds = new Set(received.map((m) => String(m._id)));
     const receivedTitles = new Set(received.map((m) => m.title.toLowerCase()));
+    // An approved extra charge's unpaid milestone isn't part of the split:
+    // it keeps its exact amount, and a copy sent back is ignored.
+    const chargeMilestones = booking.paymentMilestones.filter(
+      (m) => m.status !== "Received" && m.extraChargeId
+    );
+    const chargeIds = new Set(chargeMilestones.map((m) => String(m._id)));
+    const chargeTitles = new Set(chargeMilestones.map((m) => m.title.trim().toLowerCase()));
+    const chargeUnpaid = chargeMilestones.reduce((sum, m) => sum + (m.amount || 0), 0);
 
     const pending = req.body.milestones.filter(
       (m) =>
         !receivedIds.has(String(m.id)) &&
-        !receivedTitles.has(m.title.trim().toLowerCase())
+        !receivedTitles.has(m.title.trim().toLowerCase()) &&
+        !chargeIds.has(String(m.id)) &&
+        !chargeTitles.has(m.title.trim().toLowerCase())
     );
     if (!pending.length) {
       return invalid(res, [
@@ -1048,7 +1160,7 @@ export const updatePaymentMilestones = async (req, res) => {
     const receivedAmount = received.reduce((sum, m) => sum + (m.amount || 0), 0);
     const outstanding = Math.max(
       0,
-      Math.round((booking.totalAmount || 0) + extra - receivedAmount - unattributed)
+      Math.round((booking.totalAmount || 0) + extra - receivedAmount - unattributed - chargeUnpaid)
     );
     const amounts = pending.map((m) =>
       Math.round((outstanding * m.percentage) / pendingShare)
@@ -1061,6 +1173,7 @@ export const updatePaymentMilestones = async (req, res) => {
     );
     booking.paymentMilestones = [
       ...received.map((m) => m.toObject()),
+      ...chargeMilestones.map((m) => m.toObject()),
       ...pending.map((m, i) => {
         const previous = existing.get(String(m.id));
         return {

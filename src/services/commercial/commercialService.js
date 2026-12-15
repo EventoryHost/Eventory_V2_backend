@@ -10,7 +10,9 @@ import { round2 } from "../../utils/money.js";
 import { getActiveRules } from "./ruleSetService.js";
 import { evaluatePublication } from "./publicationEngine.js";
 import { priceAllModes } from "./pricingEngine.js";
+import { diagnosePublication } from "./diagnosisEngine.js";
 import {
+  vendorDemandInputs,
   resolveVendorDemand,
   publicationPackage,
   buildBaseline,
@@ -97,24 +99,28 @@ export async function refreshVendorTier(vendorIn, { source = "COMPUTED", by = nu
   return demand;
 }
 
-/** Publication review for one package (no write). */
+/**
+ * Publication review for one package (no write), with `diagnosis`: for a
+ * package that isn't APPROVED_FIXED, the numbers, fields and tested fixes
+ * behind each reason (diagnosisEngine.js).
+ */
 export async function evaluatePackage(pkg, vendor) {
   const rules = await getActiveRules();
   const v = vendor ?? (await loadVendor(pkg.vendorId));
   if (!v) throw new ReviewTransitionError("Vendor profile not found", 404);
   const demand = resolveVendorDemand(v, rules);
-  return evaluatePublication(
-    {
-      vendor: {
-        gstRegistered: Boolean(v.gstNumber),
-        monetizationModel: v.commercial?.monetizationModel ?? "TRIAL",
-        successfulBookingsCount: v.commercial?.successfulBookingsCount ?? 0,
-      },
-      demand,
-      pkg: publicationPackage(pkg, v),
+  const input = {
+    vendor: {
+      gstRegistered: Boolean(v.gstNumber),
+      monetizationModel: v.commercial?.monetizationModel ?? "TRIAL",
+      successfulBookingsCount: v.commercial?.successfulBookingsCount ?? 0,
     },
-    rules,
-  );
+    demand,
+    pkg: publicationPackage(pkg, v),
+  };
+  const result = evaluatePublication(input, rules);
+  const diagnosis = diagnosePublication({ ...input, vendorInputs: vendorDemandInputs(v) }, result, rules);
+  return { ...result, diagnosis, vendorId: v.id };
 }
 
 /**
@@ -147,7 +153,7 @@ export async function reviewGroupCommercials(groupFilter, { by = null } = {}) {
           "commercial.publicationOutcome": result.outcome,
           "commercial.modeEligibility": result.modes,
           "commercial.reasonCodes": result.reasonCodes,
-          "commercial.baseline": { ...result.snapshot, warnings: result.warnings },
+          "commercial.baseline": { ...result.snapshot, warnings: result.warnings, diagnosis: result.diagnosis },
           "commercial.commercialReviewedAt": now,
           "commercial.commercialReviewedBy": by,
         },
@@ -174,7 +180,15 @@ export async function assertGroupCanGoLive(groupFilter, { by = null } = {}) {
     throw new ReviewTransitionError(
       "Commercial review requires a price correction before this package can go live.",
       409,
-      { code: "PRICE_REVIEW_REQUIRED", variants: blocked.map((r) => ({ packageId: r.packageId, reasonCodes: r.reasonCodes })) },
+      {
+        code: "PRICE_REVIEW_REQUIRED",
+        variants: blocked.map((r) => ({
+          packageId: r.packageId,
+          reasonCodes: r.reasonCodes,
+          diagnosis: r.diagnosis,
+          vendorId: r.vendorId,
+        })),
+      },
     );
   }
 }
