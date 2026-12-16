@@ -186,13 +186,17 @@ export const VENDOR_NOTIFICATION_TYPES = {
   "booking.cancelledByCustomer": {
     category: "booking",
     target: booking,
+    push: true,
     showsPackageImage: true,
     title: (ctx) => `${who(ctx)} cancelled their booking`,
     body: (ctx) => `${pkg(ctx)}. Any cancellation charge will show in Payments.`,
   },
+  // Also the only row for a booking the Eventory team creates already
+  // confirmed (adminBookingOpsController), so it must reach the phone.
   "booking.confirmedByEventory": {
     category: "booking",
     target: booking,
+    push: true,
     showsPackageImage: true,
     title: () => "Booking confirmed",
     body: (ctx) => `${pkg(ctx)} is confirmed by the Eventory team.`,
@@ -206,6 +210,7 @@ export const VENDOR_NOTIFICATION_TYPES = {
   "booking.reassigned": {
     category: "booking",
     target: booking,
+    push: true,
     title: () => "New booking assigned to you",
     body: (ctx) => `${pkg(ctx)}. The Eventory team moved this booking to you.`,
   },
@@ -297,6 +302,10 @@ export const VENDOR_NOTIFICATION_TYPES = {
   "payments.milestoneReceived": {
     category: "payments",
     target: booking,
+    push: {
+      title: (ctx) => `${ctx.milestoneTitle || "Payment"} received`,
+      body: (ctx) => `${who(ctx)} made a payment for ${pkg(ctx)}.`,
+    },
     title: (ctx) => `${ctx.milestoneTitle || "Payment"} received`,
     body: (ctx) =>
       sentence(
@@ -307,6 +316,10 @@ export const VENDOR_NOTIFICATION_TYPES = {
   "payments.partialReceived": {
     category: "payments",
     target: booking,
+    push: {
+      title: () => "Partial payment received",
+      body: (ctx) => `${who(ctx)} paid part of a payment for ${pkg(ctx)}.`,
+    },
     title: () => "Partial payment received",
     body: (ctx) =>
       sentence(
@@ -317,6 +330,7 @@ export const VENDOR_NOTIFICATION_TYPES = {
   "payments.fullyPaid": {
     category: "payments",
     target: booking,
+    push: true,
     title: () => "Booking fully paid",
     body: (ctx) => `${who(ctx)} has paid the full amount for ${pkg(ctx)}.`,
   },
@@ -361,6 +375,10 @@ export const VENDOR_NOTIFICATION_TYPES = {
   "payments.refundIssued": {
     category: "payments",
     target: booking,
+    push: {
+      title: (ctx) => `Refund issued to ${who(ctx)}`,
+      body: (ctx) => `${pkg(ctx)} was cancelled, so your payout is reduced.`,
+    },
     title: (ctx) => `Refund issued to ${who(ctx)}`,
     body: (ctx) =>
       inr(ctx.amount)
@@ -370,6 +388,10 @@ export const VENDOR_NOTIFICATION_TYPES = {
   "payments.payoutProcessed": {
     category: "payments",
     target: () => ({ kind: "payments", id: null }),
+    push: {
+      title: () => "Payout processed",
+      body: () => "Your payout is on its way to your bank account.",
+    },
     title: () => "Payout processed",
     body: (ctx) => `${inr(ctx.amount) ?? "Your payout"} is on its way to your bank account.`,
   },
