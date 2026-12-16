@@ -109,7 +109,7 @@ async function buildLine({
 // sliding rather than fixed-from-creation.
 async function lockQuote(session, discount = 0) {
   const lines = quoteLinesFromSession(session);
-  const quote = lines.length ? await computeQuoteForLines(lines, discount, { customerId: session.customerId }) : null;
+  const quote = lines.length ? await computeQuoteForLines(lines, discount) : null;
   // Engine internals stay server-side (CheckoutSession's toJSON drops them).
   session.commercialSnapshots = quote?.commercialSnapshots ?? null;
   if (quote) delete quote.commercialSnapshots;

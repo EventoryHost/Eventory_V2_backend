@@ -3,7 +3,6 @@ import CartItem from "../models/CartItem.js";
 import Package from "../models/Package.js";
 import Vendor from "../models/Vendor.js";
 import { round2 } from "../utils/money.js";
-import Booking from "../models/Booking.js";
 import { computeMilestoneDueDate } from "../utils/milestoneDueDate.js";
 import { hiddenVendorKeys } from "../utils/customerVisibility.js";
 import { getActiveRules } from "./commercial/ruleSetService.js";
@@ -168,41 +167,15 @@ function computeLineMilestones(lineTotal, pkg, eventDate) {
  * documents) can reuse the exact same math as the Cart quote endpoint,
  * rather than a third, potentially-drifting reimplementation.
  */
-/**
- * Zero-Pay eligibility context for the engine (PRD §12.1): logged-in, how
- * many zero-pay bookings are still open, and whether the customer has any
- * completed history (new customers get max_active_zero_pay_bookings).
- * Outstanding Eventory balance isn't tracked yet — always 0.
+/*
+ * Commercial checks never block a customer (decision 2026-12-16): the
+ * customer is always quoted and charged the engine's price. The engine's
+ * verdict (REVIEW_REQUIRED, weak PCI, CPCI above market, fee over the
+ * ceiling…) is only recorded in the line's internal snapshot, which lands on
+ * the Booking and is flagged in the admin portal. No Zero-Pay eligibility
+ * limits are applied either, so the engine gets no customer context.
  */
-// Reason codes a customer may see. Anything describing Eventory's own
-// economics (PCI, CPCI, fee ceiling, MRER, category) collapses to one
-// neutral code — the customer never sees vendor B2B economics (PRD §17.4).
-const CUSTOMER_REASONS = new Set([
-  "MISSING_EVENT_DATE",
-  "MODE_NOT_SUPPORTED",
-  "ZERO_PAY_LOGIN_REQUIRED",
-  "ZERO_PAY_OUTSTANDING_BALANCE",
-  "ZERO_PAY_ACTIVE_LIMIT",
-]);
-
-function customerSafeReasons(codes) {
-  const safe = codes.filter((c) => CUSTOMER_REASONS.has(c));
-  return codes.length > safe.length ? [...safe, "PRICE_UNDER_REVIEW"] : safe;
-}
-
-const OPEN_BOOKING_STATUSES =["NewBooking", "Viewed", "InDiscussion", "Confirmed"];
-
-async function zeroPayCustomerContext(customerId) {
-  if (!customerId) return { loggedIn: false };
-  const id = String(customerId);
-  const [activeZeroPayBookings, completedBookings] = await Promise.all([
-    Booking.countDocuments({ customerId: id, paymentType: "FreeBooking", status: { $in: OPEN_BOOKING_STATUSES } }),
-    Booking.countDocuments({ customerId: id, status: "Completed" }),
-  ]);
-  return { loggedIn: true, outstandingBalance: 0, activeZeroPayBookings, completedBookings };
-}
-
-export async function computeQuoteForLines(lines, discount = 0, { customerId = null } = {}) {
+export async function computeQuoteForLines(lines, discount = 0) {
   if (!lines || lines.length === 0) return null;
 
   const packageIds = [...new Set(lines.map((l) => String(l.packageId)))];
@@ -235,7 +208,6 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
   const now = new Date();
   const hiddenVendors = new Set(await hiddenVendorKeys());
   const rules = await getActiveRules();
-  const customer = await zeroPayCustomerContext(customerId);
 
   const lineQuotes = lines.map((item) => {
     const pkg = packageById.get(String(item.packageId));
@@ -310,7 +282,6 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
           negotiationMode: pkg.commercial?.negotiationMode ?? "NONE",
           eventDate: item.eventDetails?.date,
           bookingDate: now,
-          customer,
         },
       },
       rules
@@ -322,7 +293,11 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
       ? { configured: false, fee: null, reason: "Convenience fee is disabled (CONVENIENCE_FEE_DISABLED)" }
       : engineFee
         ? { configured: true, fee: rounded.fee, reason: null }
-        : { configured: false, fee: null, reason: customerSafeReasons(priced.reasonCodes).join(", ") };
+        : {
+            configured: false,
+            fee: null,
+            reason: priced.reasonCodes.includes("MISSING_EVENT_DATE") ? "Pick an event date to see the service fee" : null,
+          };
 
     // The token is rounded up per package too, so a package shows the same
     // token on its own page and inside a cart with other packages.
@@ -370,9 +345,8 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
         ? { engine: "COMMERCIAL_V1", ratePct: priced.serviceFee.finalRate, gstPct: rules.tax.gstOnServiceFeePct }
         : null,
       bookingMode,
-      commercialStatus: priced.status,
-      commercialReasonCodes: customerSafeReasons(priced.reasonCodes),
-      // Internal — frozen onto the Booking (commercialSnapshot), never
+      // Internal — frozen onto the Booking (its commercial_viability_status /
+      // price_review_reason_code are the admin flags) (commercialSnapshot), never
       // serialized to the customer (see stripCommercialInternals).
       _commercial: engineFee
         ? {
@@ -423,13 +397,6 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
   // package's total up to the next ₹100 (roundServiceFee), so the order total
   // is simply the sum.
   const grandTotal = round2(Math.max(0, subtotal + gstTotal + convenienceFee - discount));
-
-  // A line the engine couldn't approve for its booking mode (Quote below
-  // CORE, weak PCI, fee ceiling breach, CPCI too high, Zero-Pay
-  // ineligibility) can't be paid for at a fixed price — checkout refuses it.
-  const commercialBlockedLines = availableLines
-    .filter((l) => l.commercialStatus !== "APPROVED")
-    .map((l) => ({ lineId: l.lineId, packageId: l.packageId, status: l.commercialStatus, reasonCodes: l.commercialReasonCodes }));
 
   // Reconcile the payment schedule against the real payable total. Each
   // line's milestones (computeLineMilestones above) only sum to that one
@@ -514,7 +481,6 @@ export async function computeQuoteForLines(lines, discount = 0, { customerId = n
     tokenAmountTotal: allTokensConfigured ? tokenAmountTotal : null,
     remainingTotal,
     allTokensConfigured,
-    commercialBlockedLines,
     note: allTokensConfigured
       ? null
       : "One or more selected vendors have no token/advance configured on their package (bookingSettings.paymentType/token) — tokenAmountTotal and remainingTotal are withheld rather than guessed. Never defaults to 25% or any other assumed percentage.",
@@ -542,7 +508,7 @@ export async function computeCartQuote(cart) {
     packageSnapshot: item.packageSnapshot,
   }));
 
-  const quote = await computeQuoteForLines(lines, cart.coupon?.discountAmount || 0, { customerId: cart.customerId });
+  const quote = await computeQuoteForLines(lines, cart.coupon?.discountAmount || 0);
   if (quote) delete quote.commercialSnapshots;
   return quote;
 }
@@ -568,7 +534,7 @@ export async function computeUnselectedCartLines(cart) {
     eventDetails: item.eventDetails,
     packageSnapshot: item.packageSnapshot,
   }));
-  const quote = await computeQuoteForLines(lines, 0, { customerId: cart.customerId });
+  const quote = await computeQuoteForLines(lines, 0);
   return quote?.lines ?? [];
 }
 

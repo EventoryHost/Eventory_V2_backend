@@ -241,6 +241,13 @@ const findOrCreateCustomer = async ({ name, phone, email }) => {
   return customer;
 };
 
+// Customer routes look bookings up by the account's _id, so map a "CUS..." id to it.
+const accountIdFor = async (customerId) => {
+  if (!String(customerId).startsWith("CUS")) return String(customerId);
+  const account = await Customer.findOne({ id: customerId }).select("_id").lean();
+  return account ? String(account._id) : null;
+};
+
 /**
  * Builds (does not save) a booking the admin enters by hand. Shared by
  * POST /api/admin/bookings and reassignment. Returns { booking, pkg } or
@@ -261,9 +268,9 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
     }
   }
 
-  const customer = carry.customerId
-    ? { id: carry.customerId }
-    : await findOrCreateCustomer(input.customer);
+  const customerId = carry.customerId
+    ? await accountIdFor(carry.customerId)
+    : await findOrCreateCustomer(input.customer).then((c) => (c ? String(c._id) : null));
   const phone = normalizePhone(input.customer.phone) || input.customer.phone || null;
   const now = new Date();
 
@@ -319,7 +326,7 @@ const buildAdminBooking = async (input, { carry = {} } = {}) => {
     vendorId: vendorRef,
     packageId: String(pkg._id),
     packageGroupId: packageGroupIdOf(pkg),
-    customerId: customer?.id ?? null,
+    customerId,
     customer: {
       name: input.customer.name.trim(),
       phone,
@@ -461,6 +468,11 @@ export const createAdminBooking = async (req, res) => {
     if (!(await saveOr400(res, booking))) return;
 
     const warnings = await afterAdminBookingCreated(booking);
+    // The customer hears about it the same way a checkout booking would:
+    // "accepted" when it was booked already confirmed, else "requested".
+    // Sent only to an opted-in, verified number (customerWhatsAppService).
+    if (booking.status === "Confirmed") customerWhatsApp.bookingStatusChanged(booking);
+    else customerWhatsApp.bookingRequested(booking);
     return respond(res, booking, warningOf(warnings), 201);
   } catch (error) {
     return serverError(res, "create booking", error);

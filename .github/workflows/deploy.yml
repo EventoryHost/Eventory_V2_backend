@@ -71,6 +71,12 @@ jobs:
           # Vendor push notifications (services/pushService.js): the whole
           # service account JSON, base64 encoded. Own secret, like Slack's.
           FIREBASE_SERVICE_ACCOUNT_BASE64: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_BASE64 }}
+          # Customer WhatsApp (config/whatsapp.js): the WHATSAPP_* and
+          # INTERAKT_* lines, one KEY=value per line, per environment. They
+          # replace the same keys from V2_*_ENV, so WhatsApp settings change
+          # here without touching the main env.
+          V2_DEV_WHATSAPP_ENV: ${{ secrets.V2_DEV_WHATSAPP_ENV }}
+          V2_PROD_WHATSAPP_ENV: ${{ secrets.V2_PROD_WHATSAPP_ENV }}
         run: |
           BRANCH="${{ steps.target.outputs.branch }}"
           APP_NAME="${{ steps.target.outputs.app_name }}"
@@ -81,8 +87,10 @@ jobs:
           # Pick the environment secret based on the deployment target
           if [ "$BRANCH" = "prod" ]; then
             RAW_ENV="$V2_PROD_ENV"
+            RAW_WHATSAPP_ENV="$V2_PROD_WHATSAPP_ENV"
           else
             RAW_ENV="$V2_DEV_ENV"
+            RAW_WHATSAPP_ENV="$V2_DEV_WHATSAPP_ENV"
           fi
 
           # Base64 encode to safely transmit special chars and RSA keys over SSH
@@ -97,6 +105,8 @@ jobs:
           echo "Slack channel id present: $([ -n "$SLACK_HELP_CHANNEL_ID" ] && echo yes || echo no)"
           B64_FIREBASE=$(printf '%s' "$FIREBASE_SERVICE_ACCOUNT_BASE64" | base64 -w 0)
           echo "Firebase service account present: $([ -n "$FIREBASE_SERVICE_ACCOUNT_BASE64" ] && echo yes || echo no)"
+          B64_WHATSAPP=$(printf '%s' "$RAW_WHATSAPP_ENV" | base64 -w 0)
+          echo "WhatsApp env secret present: $([ -n "$RAW_WHATSAPP_ENV" ] && echo yes || echo no)"
 
           ssh -i ~/.ssh/ec2_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" \
             "APP_NAME='$APP_NAME' \
@@ -109,7 +119,8 @@ jobs:
              B64_SLACK_SIGNING='$B64_SLACK_SIGNING' \
              B64_SLACK_BOT='$B64_SLACK_BOT' \
              B64_SLACK_CHANNEL='$B64_SLACK_CHANNEL' \
-             B64_FIREBASE='$B64_FIREBASE'" bash -s << 'EOF'
+             B64_FIREBASE='$B64_FIREBASE' \
+             B64_WHATSAPP='$B64_WHATSAPP'" bash -s << 'EOF'
             set -e
 
             REPO_URL="https://github.com/EventoryHost/Eventory_V2_backend.git"
@@ -165,6 +176,27 @@ jobs:
               printf 'FIREBASE_SERVICE_ACCOUNT_BASE64=%s\n' "$(echo "$B64_FIREBASE" | base64 -d)" >> .env
             fi
             echo "Firebase service account in .env: $(grep -c '^FIREBASE_SERVICE_ACCOUNT_BASE64=.' .env || true)"
+
+            # Customer WhatsApp, from its own GitHub Secret (when set): each
+            # WHATSAPP_* / INTERAKT_* line replaces that key in .env. Other
+            # keys in it are ignored, so it can never change the rest.
+            if [ -n "$B64_WHATSAPP" ]; then
+              WHATSAPP_KEYS=0
+              while IFS= read -r line || [ -n "$line" ]; do
+                line="${line%$'\r'}"
+                case "$line" in ''|'#'*) continue ;; esac
+                key="${line%%=*}"
+                if [[ ! "$key" =~ ^(WHATSAPP|INTERAKT)_[A-Z0-9_]+$ ]]; then
+                  echo "WhatsApp secret: ignored a line that isn't a WHATSAPP_/INTERAKT_ key"
+                  continue
+                fi
+                sed -i "/^${key}=/d" .env
+                printf '%s\n' "$line" >> .env
+                WHATSAPP_KEYS=$((WHATSAPP_KEYS + 1))
+              done < <(echo "$B64_WHATSAPP" | base64 -d)
+              echo "WhatsApp keys from their own secret: $WHATSAPP_KEYS"
+            fi
+            echo "WhatsApp $(grep '^WHATSAPP_NOTIFICATIONS_ENABLED=' .env || echo 'WHATSAPP_NOTIFICATIONS_ENABLED not set')"
 
             pm2 delete "$APP_NAME" >/dev/null 2>&1 || true
             pm2 start server.js --name "$APP_NAME" --update-env
