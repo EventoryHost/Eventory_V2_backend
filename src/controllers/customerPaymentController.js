@@ -148,23 +148,6 @@ function isValidWebhookSignature(rawBody, timestamp, signature) {
  * actually enforced canContinue before calling this.
  */
 /**
- * Commercial Engine gate (PRD §14.1): a line whose booking mode isn't
- * APPROVED — Quote below CORE, weak PCI, fee ceiling breach, CPCI above
- * limit, Zero-Pay ineligibility, missing event date — can't be paid for at a
- * fixed price. Returns the 409 body, or null when every line is clear.
- */
-function commercialBlockResponse(quote) {
-  const blocked = quote?.commercialBlockedLines || [];
-  if (!blocked.length) return null;
-  return {
-    status: "FAILED",
-    code: "COMMERCIAL_REVIEW_REQUIRED",
-    message: "One or more items can't be booked at a fixed price right now — remove them or request a quote.",
-    lines: blocked,
-  };
-}
-
-/**
  * Never charge a stale quote: if a line's variant was deactivated/deleted or
  * repriced since the quote was locked, re-lock it with the live prices and
  * refuse this attempt (409) so the customer sees — and pays — the real total.
@@ -213,9 +196,6 @@ export const createTokenPayment = async (req, res) => {
         validation: { contact, lines },
       });
     }
-
-    const blocked = commercialBlockResponse(session.lockedQuote);
-    if (blocked) return res.status(409).json(blocked);
 
     const tokenAmount = session.lockedQuote?.tokenAmountTotal;
     if (tokenAmount == null || tokenAmount <= 0) {
@@ -856,8 +836,6 @@ export const confirmFreeCheckout = async (req, res) => {
     const stale = await staleQuoteResponse(session);
     if (stale) return res.status(409).json(stale);
     const quote = session.lockedQuote;
-    const blocked = commercialBlockResponse(quote);
-    if (blocked) return res.status(409).json(blocked);
     if (!quote || !quote.allTokensConfigured || quote.tokenAmountTotal !== 0) {
       return res.status(400).json({
         status: "FAILED",

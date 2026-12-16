@@ -4,7 +4,7 @@ import { buildGroupFilter } from "../utils/packageGroup.js";
 import { ReviewTransitionError } from "../utils/reviewTransitionError.js";
 import { resolveVendorForPackage } from "../utils/resolveVendor.js";
 import { profileGaps, READINESS_FIELDS } from "./vendorReadinessService.js";
-import { reviewGroupCommercials, assertGroupCanGoLive } from "./commercial/commercialService.js";
+import { flagGroupCommercials } from "./commercial/commercialService.js";
 
 /**
  * The package approval state machine.
@@ -149,11 +149,11 @@ const assertVendorReady = async (vendorIdRaw) => {
 /**
  * @desc EM clears the package for sale. The vendor still has to publish it.
  * Approval also runs the Commercial Engine publication review (PRD §13.3)
- * and stores its outcome per variant; go-live enforces it.
+ * and stores its outcome per variant — as a flag for the admin, never a block.
  */
 export const approveGroup = async (groupFilter, { by } = {}) => {
   const result = await transition(groupFilter, "Approved", { by, set: { emAction: null } });
-  result.commercial = await reviewGroupCommercials(groupFilter, { by });
+  result.commercial = await flagGroupCommercials(groupFilter, { by });
   return result;
 };
 
@@ -286,12 +286,14 @@ export const rejectGroup = async (groupFilter, { reason, by } = {}) =>
   });
 
 /**
- * @desc Vendor publishes an approved package to the marketplace. Refused
- * while its commercial review says PRICE_REVIEW_REQUIRED.
+ * @desc Vendor publishes an approved package to the marketplace. The
+ * commercial review is re-run and flagged (result.commercial), never a block.
  */
 export const goLiveGroup = async (groupFilter, { by } = {}) => {
-  await assertGroupCanGoLive(groupFilter, { by });
-  return transition(groupFilter, "WentLive", { by });
+  const commercial = await flagGroupCommercials(groupFilter, { by, onlyStatus: "Approved" });
+  const result = await transition(groupFilter, "WentLive", { by });
+  result.commercial = commercial;
+  return result;
 };
 
 /** @desc Vendor takes a live package off the marketplace without losing its approval. */
@@ -312,8 +314,10 @@ export const resumeGroup = async (groupFilter, { by } = {}) => {
       409
     );
   }
-  await assertGroupCanGoLive(groupFilter, { by });
-  return transition(groupFilter, "Resumed", { by });
+  const commercial = await flagGroupCommercials(groupFilter, { by, onlyStatus: "Paused" });
+  const result = await transition(groupFilter, "Resumed", { by });
+  result.commercial = commercial;
+  return result;
 };
 
 /** @desc Convenience wrapper for callers holding a packageGroupId string. */

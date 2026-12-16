@@ -4,7 +4,6 @@ import Vendor from "../models/Vendor.js";
 import CommercialRuleSet from "../models/CommercialRuleSet.js";
 import CommercialEvent from "../models/CommercialEvent.js";
 import Booking from "../models/Booking.js";
-import CheckoutSession from "../models/CheckoutSession.js";
 import VendorCategoryHistory from "../models/VendorCategoryHistory.js";
 import {
   CRITICALITIES,
@@ -361,8 +360,9 @@ export const reviewPackageGroup = async (req, res) => {
 
 /**
  * GET /api/admin/commercial/review-queue?outcome=PRICE_REVIEW_REQUIRED|QUOTE_ONLY&days=30
- * Packages whose commercial review did not clear fixed pricing, plus live
- * lines customers were refused at checkout in the last `days` (default 30).
+ * Packages whose commercial review flagged them, plus bookings made in the
+ * last `days` (default 30) whose price was outside the pricing rules.
+ * Nothing is refused any more (decision 2026-12-16): these are flags only.
  */
 export const getPriceReviewQueue = async (req, res) => {
   try {
@@ -370,7 +370,7 @@ export const getPriceReviewQueue = async (req, res) => {
     const days = Math.min(Number(req.query.days) || 30, 365);
     const since = new Date(Date.now() - days * 86400000);
 
-    const [packages, blocked] = await Promise.all([
+    const [packages, flagged] = await Promise.all([
       Package.find({
         "commercial.publicationOutcome": { $in: outcomes },
         packageStatus: { $in: ["Under Review", "Approved", "Live"] },
@@ -381,18 +381,25 @@ export const getPriceReviewQueue = async (req, res) => {
         )
         .sort({ "commercial.commercialReviewedAt": -1 })
         .lean(),
-      CheckoutSession.aggregate([
-        { $match: { updatedAt: { $gte: since }, "lockedQuote.commercialBlockedLines.0": { $exists: true } } },
-        { $unwind: "$lockedQuote.commercialBlockedLines" },
+      Booking.aggregate([
         {
-          $group: {
-            _id: "$lockedQuote.commercialBlockedLines.packageId",
-            sessions: { $sum: 1 },
-            lastSeenAt: { $max: "$updatedAt" },
-            statuses: { $addToSet: "$lockedQuote.commercialBlockedLines.status" },
+          $match: {
+            createdAt: { $gte: since },
+            commercialSnapshot: { $ne: null },
+            "commercialSnapshot.commercial_viability_status": { $nin: ["APPROVED", null] },
           },
         },
-        { $sort: { sessions: -1 } },
+        { $unwind: { path: "$commercialSnapshot.price_review_reason_code", preserveNullAndEmptyArrays: true } },
+        {
+          $group: {
+            _id: "$packageId",
+            bookingIds: { $addToSet: "$bookingId" },
+            lastBookedAt: { $max: "$createdAt" },
+            reasonCodes: { $addToSet: "$commercialSnapshot.price_review_reason_code" },
+          },
+        },
+        { $addFields: { bookings: { $size: "$bookingIds" } } },
+        { $sort: { bookings: -1 } },
       ]),
     ]);
 
@@ -411,7 +418,7 @@ export const getPriceReviewQueue = async (req, res) => {
         baseline: p.commercial?.baseline ?? null,
         reviewedAt: p.commercial?.commercialReviewedAt ?? null,
       })),
-      blockedAtCheckout: { days, packages: blocked.map((b) => ({ packageId: b._id, ...b, _id: undefined })) },
+      flaggedBookings: { days, packages: flagged.map((b) => ({ packageId: b._id, ...b, _id: undefined })) },
     });
   } catch (error) {
     fail(res, error, "Failed to load price review queue");
