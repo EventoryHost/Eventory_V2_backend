@@ -130,12 +130,20 @@ export function buildBaseline({ pkg, vendor, rules, vendorB2B }) {
   // PCI is a property of the package price, not of a line's add-ons.
   const pciResult = computePci(packageVendorB2B(pkg, vendor), c.b2cPriceVerified ? c.verifiedVendorB2CPrice : null, rules);
 
+  // Runtime pricing never stops on missing data: a PROVISIONAL vendor or an
+  // undecided criticality prices on rules.pricingFallback (the package
+  // review flags the gap separately). Publication uses its own inputs.
+  const fallback = rules.pricingFallback || {};
+  const pricingTier = demand.tier === "PROVISIONAL" ? fallback.demandTier ?? null : demand.tier;
+  const pricingCriticality = criticality ?? fallback.criticality ?? null;
+
   return {
     demand,
     criticality,
     baseline: {
       vendorB2B: b2b,
-      category: criticality ? commercialCategory(criticality, demand.tier, rules) : null,
+      category: pricingCriticality && pricingTier ? commercialCategory(pricingCriticality, pricingTier, rules) : null,
+      categoryFallback: pricingTier !== demand.tier || pricingCriticality !== criticality,
       band: b2b > 0 ? packageBand(b2b, rules) : null,
       pci: pciResult.pci,
       pciBand: pciResult.band,

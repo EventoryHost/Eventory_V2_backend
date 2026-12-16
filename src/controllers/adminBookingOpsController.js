@@ -468,6 +468,11 @@ export const createAdminBooking = async (req, res) => {
     if (!(await saveOr400(res, booking))) return;
 
     const warnings = await afterAdminBookingCreated(booking);
+    // The customer hears about it the same way a checkout booking would:
+    // "accepted" when it was booked already confirmed, else "requested".
+    // Sent only to an opted-in, verified number (customerWhatsAppService).
+    if (booking.status === "Confirmed") customerWhatsApp.bookingStatusChanged(booking);
+    else customerWhatsApp.bookingRequested(booking);
     return respond(res, booking, warningOf(warnings), 201);
   } catch (error) {
     return serverError(res, "create booking", error);

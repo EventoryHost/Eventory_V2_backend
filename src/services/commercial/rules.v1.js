@@ -128,6 +128,13 @@ export const RULES_V1 = {
     CRITICAL: { HIGH: "CAT_1", MODERATE: "CAT_2", LOW: "CAT_3" },
     NON_CRITICAL: { HIGH: "CAT_4", MODERATE: "CAT_5", LOW: "CAT_6" },
   },
+  // Commercial checks never block a sale (2026-12-16), so a customer price
+  // must exist even when the category can't be derived. Used for PRICING
+  // ONLY; the package review still flags the missing data for the admin.
+  pricingFallback: {
+    demandTier: "MODERATE", // vendor's bookings/years missing (PROVISIONAL)
+    criticality: "NON_CRITICAL", // no approved criticality and unknown vendor type
+  },
 
   // ── §6.1 Package bands (on Vendor B2B) ──────────────────────────────────
   packageBands: [

@@ -165,31 +165,34 @@ export async function reviewGroupCommercials(groupFilter, { by = null } = {}) {
 }
 
 /**
- * Go-live gate: a variant whose commercial review ends in
- * PRICE_REVIEW_REQUIRED can't be published. The review is re-run on every
- * go-live, so whatever the EM corrected since approval (commercial values,
- * the vendor's profile, rules) counts straight away.
+ * Commercial review on approve / go-live — a FLAG, never a block (decision
+ * 2026-12-16). The review is re-run and stored, so whatever the EM corrected
+ * (commercial values, the vendor's profile, rules) shows straight away, and
+ * the variants that came out QUOTE_ONLY / PRICE_REVIEW_REQUIRED are returned
+ * for the admin to see. A failing review (e.g. vendor profile missing) is
+ * logged and skipped: it must not stop the package either.
  */
-export async function assertGroupCanGoLive(groupFilter, { by = null } = {}) {
-  const approved = await Package.find({ ...groupFilter, packageStatus: "Approved" }).select("_id").lean();
-  const approvedIds = new Set(approved.map((v) => String(v._id)));
-  const results = (await reviewGroupCommercials(groupFilter, { by })).filter((r) => approvedIds.has(String(r.packageId)));
-
-  const blocked = results.filter((r) => r.outcome === "PRICE_REVIEW_REQUIRED");
-  if (blocked.length) {
-    throw new ReviewTransitionError(
-      "Commercial review requires a price correction before this package can go live.",
-      409,
-      {
-        code: "PRICE_REVIEW_REQUIRED",
-        variants: blocked.map((r) => ({
-          packageId: r.packageId,
-          reasonCodes: r.reasonCodes,
-          diagnosis: r.diagnosis,
-          vendorId: r.vendorId,
-        })),
-      },
+export async function flagGroupCommercials(groupFilter, { by = null, onlyStatus = null } = {}) {
+  try {
+    const scoped = onlyStatus
+      ? new Set(
+          (await Package.find({ ...groupFilter, packageStatus: onlyStatus }).select("_id").lean()).map((v) => String(v._id)),
+        )
+      : null;
+    const results = (await reviewGroupCommercials(groupFilter, { by })).filter(
+      (r) => !scoped || scoped.has(String(r.packageId)),
     );
+    return results.map((r) => ({
+      packageId: r.packageId,
+      variantType: r.variantType,
+      outcome: r.outcome,
+      reasonCodes: r.reasonCodes,
+      diagnosis: r.diagnosis,
+      vendorId: r.vendorId,
+    }));
+  } catch (err) {
+    console.error("[commercial] review skipped:", err.message);
+    return [];
   }
 }
 

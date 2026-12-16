@@ -48,7 +48,8 @@ async function serviceFeePreview(pkg, date, extras = 0) {
     displayPrice: quote.grandTotal,
     tokenAmount: quote.tokenAmountTotal,
     bookingMode: line.bookingMode,
-    bookable: line.commercialStatus === "APPROVED",
+    // Commercial checks never block a customer; kept for clients that read it.
+    bookable: true,
     reason: null,
   };
 }
