@@ -9,6 +9,14 @@
  * event; services/customerWhatsAppService.js turns it into bodyValues by
  * this order, so a template's variables are only ever defined here.
  *
+ * `urlButton` — the var that fills the template's dynamic URL button
+ * (button 0), e.g. "Pay now" → https://eventory.in/bookings/{{1}}. That
+ * {{1}} is the button's own placeholder, numbered separately from the body's
+ * `variables` (so it is never the body's {{1}}). The button's base URL lives
+ * in the approved template; only the suffix is sent.
+ * Sent only while WHATSAPP_PAYMENT_LINK_BUTTON is on — the approved template
+ * must have the button by then, or Interakt rejects every send.
+ *
  * `ttlHours` — how long a message stays worth sending. A send that is still
  * failing past this is dropped rather than delivered late (the caller can
  * pass an exact `expiresAt` instead, e.g. "before the event starts").
@@ -87,12 +95,14 @@ export const CUSTOMER_WHATSAPP_TYPES = {
     title: "Payment reminder",
     category: "UTILITY",
     variables: ["customerName", "amount", "milestoneTitle", "bookingId", "dueDate"],
+    urlButton: "payBookingId",
     ttlHours: 24,
   },
   paymentOverdue: {
     title: "Payment due / overdue",
     category: "UTILITY",
     variables: ["customerName", "amount", "milestoneTitle", "bookingId", "dueDate"],
+    urlButton: "payBookingId",
     ttlHours: 24,
   },
   paymentSchedule: {

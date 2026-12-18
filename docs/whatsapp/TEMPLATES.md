@@ -185,6 +185,8 @@ Only sent when Cashfree itself reports the payment failed or the order expired o
 | {{4}} | Booking ID | EVT20261110101500123 |
 | {{5}} | Due date | 1 Dec 2026 |
 
+**Button:** Call to action → *Visit website*, text **Pay now**, URL type **Dynamic**: `https://eventory.in/bookings/{{1}}` (sample `EVT20261110101500123`). This `{{1}}` is the **button's own** placeholder — WhatsApp numbers button variables separately from the message text, so it is not the text's {{1}} (customer name). The code fills it with the booking ID, the same value as the text's {{4}}; the page asks the customer to sign in if needed, then shows the booking with its **Pay** action. Sent only while `WHATSAPP_PAYMENT_LINK_BUTTON=true` — turn that on only after this template, with the button, is approved, or every send is rejected.
+
 ### 11. Refund initiated
 `WHATSAPP_TEMPLATE_REFUND_INITIATED` · suggested name `eventory_refund_initiated` · **Utility**
 
@@ -323,6 +325,8 @@ These five come from the "Customer WhatsApp Notifications" brief. Each has a rea
 | {{3}} | Instalment title, as the vendor named it | Advance 2 |
 | {{4}} | Booking ID | EVT20261110101500123 |
 | {{5}} | Due date | 1 Dec 2026 |
+
+**Button:** Call to action → *Visit website*, text **Pay now**, URL type **Dynamic**: `https://eventory.in/bookings/{{1}}` (sample `EVT20261110101500123`). This `{{1}}` is the **button's own** placeholder — WhatsApp numbers button variables separately from the message text, so it is not the text's {{1}} (customer name). The code fills it with the booking ID, the same value as the text's {{4}}; the page asks the customer to sign in if needed, then shows the booking with its **Pay** action. Sent only while `WHATSAPP_PAYMENT_LINK_BUTTON=true` — turn that on only after this template, with the button, is approved, or every send is rejected.
 
 **When it's sent:** once per instalment, on the first run after its due date passes (within 3 days of it), during the 09:00–21:00 IST window. The same eligibility rules as the payment reminder (10) apply. One template covers the first and later instalments, because {{3}} names which one it is.
 

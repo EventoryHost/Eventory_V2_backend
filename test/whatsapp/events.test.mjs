@@ -181,6 +181,24 @@ test("10. payment reminder — per milestone and due date, expires at due date",
   assert.equal(last().input.dedupeKey, `paymentReminder:EVT20261101000000001:m1:${dueDate.getTime()}`);
   assert.equal(last().input.expiresAt, dueDate);
   assert.deepEqual(values(), ["Asha", "₹15,000", "Advance 2", "EVT20261101000000001", "1 Dec 2026"]);
+  assert.equal(last().input.vars.payBookingId, "EVT20261101000000001", "the Pay now button opens this booking");
+});
+
+test("final bill reminder and overdue — the Pay now button opens the event's first booking", async () => {
+  const { events, last } = harness();
+  const group = {
+    key: "evt-group-1",
+    bookings: [booking(), booking({ bookingId: "EVT20261101000000002" })],
+    amount: 25000,
+    dueDate: new Date("2026-12-01T06:30:00Z"),
+  };
+  await events.finalBillReady(group);
+  assert.equal(last().type, "paymentReminder");
+  assert.equal(last().input.vars.bookingId, "EVT20261101000000001, EVT20261101000000002");
+  assert.equal(last().input.vars.payBookingId, "EVT20261101000000001");
+  await events.finalBillOverdue(group, new Date("2026-12-04T06:30:00Z"));
+  assert.equal(last().type, "paymentOverdue");
+  assert.equal(last().input.vars.payBookingId, "EVT20261101000000001");
 });
 
 test("11. refund initiated — needs a positive refund", async () => {
@@ -298,4 +316,5 @@ test("payment overdue — per instalment and due date, with expiry", async () =>
   assert.equal(last().input.dedupeKey, `paymentOverdue:EVT20261101000000001:m1:${dueDate.getTime()}`);
   assert.equal(last().input.expiresAt, expiresAt);
   assert.deepEqual(values(), ["Asha", "₹15,000", "Advance 2", "EVT20261101000000001", "1 Dec 2026"]);
+  assert.equal(last().input.vars.payBookingId, "EVT20261101000000001");
 });

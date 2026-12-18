@@ -242,3 +242,48 @@ test("retryDue drops a retry when the customer has since opted out", async () =>
   assert.match(store.all()[0].failureReason, /no_consent/);
   assert.equal(client.calls.length, 3, "no further call after opt-out");
 });
+
+// ── "Pay now" URL button (payment templates) ─────────────────────────────
+const payInput = (extra = {}) => ({
+  customerId: "x",
+  dedupeKey: "paymentReminder:EVT1:m1",
+  refs: { bookingId: "EVT1" },
+  vars: { amount: "₹100", milestoneTitle: "Final", bookingId: "EVT1", dueDate: "1 Dec 2026", payBookingId: "EVT1" },
+  ...extra,
+});
+
+test("Pay now button is not sent until WHATSAPP_PAYMENT_LINK_BUTTON is on", async () => {
+  const { svc, client } = service();
+  assert.equal((await svc.notify("paymentReminder", payInput())).status, "submitted");
+  assert.equal(client.calls[0].buttonValues, undefined);
+});
+
+test("Pay now button carries the booking id as the URL suffix when switched on", async () => {
+  const { svc, client } = service({ env: { WHATSAPP_PAYMENT_LINK_BUTTON: "true" } });
+  assert.equal((await svc.notify("paymentReminder", payInput())).status, "submitted");
+  assert.deepEqual(client.calls[0].buttonValues, { 0: ["EVT1"] });
+  assert.equal((await svc.notify("paymentOverdue", payInput({ dedupeKey: "paymentOverdue:EVT1:m1" }))).status, "submitted");
+  assert.deepEqual(client.calls[1].buttonValues, { 0: ["EVT1"] });
+});
+
+test("templates without a URL button never get buttonValues", async () => {
+  const { svc, client } = service({ env: { WHATSAPP_PAYMENT_LINK_BUTTON: "true" } });
+  await svc.notify("bookingRequest", input());
+  assert.equal(client.calls[0].buttonValues, undefined);
+});
+
+test("a retried payment reminder resends its button, then drops it once settled", async () => {
+  let clock = new Date("2026-11-12T06:00:00Z");
+  const now = () => clock;
+  const busy = () => new InteraktError("busy", { retryable: true });
+  const client = fakeClient([busy(), busy(), busy(), { messageId: "late" }]);
+  const { svc, store } = service({ client, now, env: { WHATSAPP_PAYMENT_LINK_BUTTON: "true" } });
+  assert.equal((await svc.notify("paymentReminder", payInput())).status, "retry_scheduled");
+  assert.deepEqual(store.all()[0].pendingButtonValues, { 0: ["EVT1"] });
+  clock = new Date(clock.getTime() + 60 * 60 * 1000);
+  await svc.retryDue();
+  assert.deepEqual(client.calls.at(-1).buttonValues, { 0: ["EVT1"] });
+  const [row] = store.all();
+  assert.equal(row.status, "submitted");
+  assert.equal(row.pendingButtonValues, undefined);
+});
