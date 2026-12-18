@@ -104,6 +104,9 @@ export function whatsappConfig(env = process.env) {
     ratePerMinute: intOr(env.WHATSAPP_RATE_LIMIT_PER_MINUTE, 240, { min: 1, max: 6000 }),
 
     scheduleWindowIst: validWindow ? { start: windowStart, end: windowEnd } : { start: 9, end: 21 },
+    // The payment templates' "Pay now" button (CUSTOMER_WHATSAPP_TYPES
+    // urlButton). Turn on only once the approved templates have the button.
+    paymentLinkButton: truthy(env.WHATSAPP_PAYMENT_LINK_BUTTON),
     paymentReminderLeadHours: intOr(env.WHATSAPP_PAYMENT_REMINDER_LEAD_HOURS, 48, { min: 1, max: 24 * 14 }),
     // Repeated proposal edits within this many minutes produce one message.
     modificationThrottleMinutes: intOr(env.WHATSAPP_MODIFICATION_THROTTLE_MINUTES, 30, { min: 0, max: 24 * 60 }),

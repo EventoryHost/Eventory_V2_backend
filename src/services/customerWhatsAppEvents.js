@@ -258,6 +258,7 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
           milestoneTitle: trimmed(milestone.title) || "instalment",
           bookingId: booking.bookingId,
           dueDate: formatDate(milestone.dueDate),
+          payBookingId: booking.bookingId,
         },
       });
     }),
@@ -276,6 +277,7 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
           milestoneTitle: trimmed(milestone.title) || "instalment",
           bookingId: booking.bookingId,
           dueDate: formatDate(milestone.dueDate),
+          payBookingId: booking.bookingId,
         },
       });
     }),
@@ -296,6 +298,8 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
           milestoneTitle: "Final bill",
           bookingId: group.bookings.map((b) => b.bookingId).join(", "),
           dueDate: formatDate(group.dueDate),
+          // The event's booking page pays the whole final bill.
+          payBookingId: first.bookingId,
         },
       });
     }),
@@ -314,6 +318,8 @@ export function createCustomerWhatsAppEvents({ notify = notifyCustomerWhatsApp, 
           milestoneTitle: "Final bill",
           bookingId: group.bookings.map((b) => b.bookingId).join(", "),
           dueDate: formatDate(group.dueDate),
+          // The event's booking page pays the whole final bill.
+          payBookingId: first.bookingId,
         },
       });
     }),
