@@ -531,7 +531,10 @@ export const getPopularPackages = async (req, res) => {
       { $limit: Math.max(limit * 3, 30) },
     ]);
 
-    const rankedIds = ranked.map((r) => r._id);
+    // Imported/offline bookings carry a non-ObjectId packageId (e.g.
+    // "OFFLINE_IMPORT") — casting that in Package.find({_id:{$in}}) threw and
+    // 500'd the whole feed, so only real ObjectIds are looked up.
+    const rankedIds = ranked.map((r) => r._id).filter((id) => mongoose.Types.ObjectId.isValid(id));
     const visibleVendor = await visibleVendorIdClause();
     const rankedPackages = rankedIds.length
       ? await Package.find({ _id: { $in: rankedIds }, packageStatus: "Live", ...visibleVendor })
