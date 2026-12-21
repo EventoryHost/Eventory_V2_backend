@@ -113,11 +113,18 @@ export const getWishlist = async (req, res) => {
     // which the direct item.vendorId populate (itemType:"Vendor" saves,
     // always a real Vendor._id set at add-time, not derived from
     // Package.vendorId) doesn't need and is left as a normal populate.
+    // vendorId is resolved manually too: a saved vendor may be stored by its
+    // public "VEN…" id, which makes a Vendor populate throw a CastError (500).
     const items = await WishlistItem.find({ customerId: req.customer._id })
       .sort({ createdAt: -1 })
       .populate({ path: "packageId", select: PACKAGE_CARD_FIELDS })
-      .populate({ path: "vendorId", select: PUBLIC_VENDOR_FIELDS })
       .lean();
+
+    await Promise.all(
+      items.map(async (item) => {
+        if (item.itemType === "Vendor") item.vendorId = await resolveVendorForPackage(item.vendorId);
+      })
+    );
 
     const hiddenVendors = new Set(await hiddenVendorKeys());
     const enriched = await Promise.all(
@@ -308,8 +315,13 @@ export const getSharedWishlist = async (req, res) => {
       .select("-note")
       .sort({ createdAt: -1 })
       .populate({ path: "packageId", select: PACKAGE_CARD_FIELDS })
-      .populate({ path: "vendorId", select: PUBLIC_VENDOR_FIELDS })
       .lean();
+
+    await Promise.all(
+      savedItems.map(async (item) => {
+        if (item.itemType === "Vendor") item.vendorId = await resolveVendorForPackage(item.vendorId);
+      })
+    );
 
     // A shared link shows only what customers may still see.
     const hiddenVendors = new Set(await hiddenVendorKeys());
