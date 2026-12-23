@@ -62,6 +62,16 @@ export function buildBodyValues(type, vars = {}) {
 }
 
 /**
+ * The template's buttonValues for its dynamic URL button, or undefined when
+ * it has none or the button isn't switched on (config.paymentLinkButton).
+ */
+export function buildButtonValues(type, vars = {}, config = {}) {
+  const def = CUSTOMER_WHATSAPP_TYPES[type];
+  if (!def?.urlButton || !config.paymentLinkButton) return undefined;
+  return { 0: [cleanValue(vars[def.urlButton])] };
+}
+
+/**
  * Whether this customer may get a WhatsApp message now. Returns
  * { ok: true, recipient } or { ok: false, reason }.
  */
@@ -145,7 +155,7 @@ export const mongoStore = {
       { $set: { status: "sending", nextAttemptAt: null } },
       { new: true, sort: { nextAttemptAt: 1 } }
     )
-      .select("+pendingBodyValues")
+      .select("+pendingBodyValues +pendingButtonValues")
       .lean();
   },
   async expireStaleSending(cutoff) {
@@ -153,7 +163,7 @@ export const mongoStore = {
       { status: "sending", updatedAt: { $lt: cutoff } },
       {
         $set: { status: "unknown", failureReason: "Interrupted while sending — outcome unknown, not retried" },
-        $unset: { pendingBodyValues: 1 },
+        $unset: { pendingBodyValues: 1, pendingButtonValues: 1 },
       }
     );
     return result.modifiedCount || 0;
@@ -193,7 +203,7 @@ export function createCustomerWhatsAppService({
    * Sends [row] and records the outcome on it. row.attempts counts earlier
    * tries (a scheduler retry continues the count).
    */
-  async function deliver(row, bodyValues, recipient, config) {
+  async function deliver(row, bodyValues, recipient, config, buttonValues) {
     const client = clientFor(config);
     let attempts = row.attempts || 0;
     const base = { notificationId: String(row._id), type: row.type, template: row.templateName };
@@ -208,6 +218,7 @@ export function createCustomerWhatsAppService({
           templateName: row.templateName,
           languageCode: row.languageCode,
           bodyValues,
+          buttonValues,
           // Lets a webhook find this row even if we never saw the message id.
           callbackData: String(row._id),
         });
@@ -222,7 +233,7 @@ export function createCustomerWhatsAppService({
             failureCode: null,
             nextAttemptAt: null,
           },
-          { pendingBodyValues: 1 }
+          { pendingBodyValues: 1, pendingButtonValues: 1 }
         );
         log("info", "submitted", { ...base, attempts, interaktMessageId: messageId });
         return { status: "submitted", messageId };
@@ -247,6 +258,7 @@ export function createCustomerWhatsAppService({
             failureReason: reason,
             failureCode: code,
             pendingBodyValues: bodyValues,
+            ...(buttonValues ? { pendingButtonValues: buttonValues } : {}),
           });
           log("warn", "retry_scheduled", { ...base, attempts, code, nextAttemptAt: nextAttemptAt.toISOString() });
           return { status: "retry_scheduled", reason };
@@ -263,7 +275,7 @@ export function createCustomerWhatsAppService({
             failedAt: status === "failed" ? now() : null,
             nextAttemptAt: null,
           },
-          { pendingBodyValues: 1 }
+          { pendingBodyValues: 1, pendingButtonValues: 1 }
         );
         log(code === "AUTH" || code === "NO_CREDENTIALS" ? "error" : "warn", status, { ...base, attempts, code, reason });
         return { status, reason };
@@ -331,6 +343,8 @@ export function createCustomerWhatsAppService({
         customerName: input.vars?.customerName || firstName(customer.name) || "there",
       });
 
+      const buttonValues = buildButtonValues(type, input.vars, config);
+
       const row = await store.insert({
         customerId: String(customer._id),
         customerPublicId: customer.id ?? null,
@@ -360,7 +374,7 @@ export function createCustomerWhatsAppService({
         });
         return { status: "dry_run" };
       }
-      return await deliver(row, bodyValues, eligibility.recipient, config);
+      return await deliver(row, bodyValues, eligibility.recipient, config, buttonValues);
     } catch (error) {
       log("error", "notify_failed", { type, message: error?.message });
       return { status: "error", reason: error?.message };
@@ -382,7 +396,7 @@ export function createCustomerWhatsAppService({
       const row = await store.claimRetry(at);
       if (!row) break;
       const fail = (reason) =>
-        store.update(row._id, { status: "failed", failureReason: reason, failedAt: now() }, { pendingBodyValues: 1 });
+        store.update(row._id, { status: "failed", failureReason: reason, failedAt: now() }, { pendingBodyValues: 1, pendingButtonValues: 1 });
 
       if (row.expiresAt && at >= new Date(row.expiresAt)) {
         await fail("Expired before it could be sent");
@@ -399,7 +413,7 @@ export function createCustomerWhatsAppService({
         await fail("Message values missing — cannot resend");
         continue;
       }
-      await deliver(row, row.pendingBodyValues || [], eligibility.recipient, config);
+      await deliver(row, row.pendingBodyValues || [], eligibility.recipient, config, row.pendingButtonValues);
     }
     return processed;
   }

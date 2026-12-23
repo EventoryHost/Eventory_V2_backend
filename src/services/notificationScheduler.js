@@ -9,6 +9,7 @@ import {
 } from "./vendorNotificationService.js";
 import { customerWhatsAppJobs } from "./customerWhatsAppScheduler.js";
 import { autoCompleteCheck, chaseFrom } from "../utils/finalBill.js";
+import Payment from "../models/Payment.js";
 
 /**
  * Time-based vendor reminders: nothing happens at the moment they are due,
@@ -240,9 +241,50 @@ async function autoCompleteBookings(now) {
   return completed;
 }
 
+// ── Payment reconciliation ─────────────────────────────────────────────────
+// A customer can pay at Cashfree and never come back to the return page, and
+// the webhook can be missed or fail part-way. Without this sweep such a
+// payment stayed PENDING (or PAID-but-unapplied) forever: the money was taken
+// and the booking still showed the token unpaid. Every pass asks Cashfree
+// about recent PENDING payments and re-applies PAID ones that never reached
+// their booking (customerPaymentController.reconcilePayment — idempotent).
+const PAYMENT_PENDING_MIN_AGE = 3 * MINUTE; // leave a live checkout alone
+const PAYMENT_LOOKBACK = 7 * DAY;
+
+async function reconcilePayments(now) {
+  const { reconcilePayment } = await import("../controllers/customerPaymentController.js");
+  const candidates = await Payment.find({
+    $or: [
+      { status: "PENDING", createdAt: { $gte: new Date(now.getTime() - PAYMENT_LOOKBACK), $lte: new Date(now.getTime() - PAYMENT_PENDING_MIN_AGE) } },
+      {
+        status: "PAID",
+        bookingCreated: { $ne: true },
+        applyOutcome: null,
+        updatedAt: { $gte: new Date(now.getTime() - PAYMENT_LOOKBACK), $lte: new Date(now.getTime() - MINUTE) },
+      },
+    ],
+  })
+    .sort({ createdAt: 1 })
+    .limit(100);
+
+  let fixed = 0;
+  for (const payment of candidates) {
+    try {
+      const outcome = await reconcilePayment(payment);
+      if (outcome === "paid_applied" || outcome === "applied_retry") {
+        fixed++;
+        console.warn(`[scheduler] reconciled payment ${payment._id} (${payment.cfOrderId}): ${outcome}`);
+      }
+    } catch (error) {
+      console.error(`[scheduler] reconciling payment ${payment._id} (${payment.cfOrderId}) failed:`, error.message);
+    }
+  }
+  return fixed;
+}
+
 // Customer WhatsApp jobs ride the same loop (customerWhatsAppScheduler.js);
 // each is a no-op while WHATSAPP_NOTIFICATIONS_ENABLED is off.
-const JOBS = { responseClosing, paymentsOverdue, setupReminders, requestsPending, autoCompleteBookings, ...customerWhatsAppJobs };
+const JOBS = { responseClosing, paymentsOverdue, setupReminders, requestsPending, autoCompleteBookings, reconcilePayments, ...customerWhatsAppJobs };
 
 let running = false;
 

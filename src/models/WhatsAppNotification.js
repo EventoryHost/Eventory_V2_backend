@@ -72,6 +72,8 @@ const WhatsAppNotificationSchema = new mongoose.Schema(
     // them to resend) and unset once the message settles.
     variableCount: { type: Number, default: 0 },
     pendingBodyValues: { type: [String], default: undefined, select: false },
+    // Interakt buttonValues ({ "0": ["EVTY…"] }) kept for a retry, like the body values.
+    pendingButtonValues: { type: mongoose.Schema.Types.Mixed, default: undefined, select: false },
 
     status: { type: String, enum: WHATSAPP_STATUSES, default: "sending", index: true },
     interaktMessageId: { type: String, default: undefined },

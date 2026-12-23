@@ -122,8 +122,66 @@ async function applyPaidPayment(payment) {
   }
   // Phase 4 Step 19 — creates the bookings for this checkout, once.
   if (session && !payment.bookingCreated) {
+    // This can now be a RETRY of an earlier attempt that threw part-way
+    // (see reconcilePayment). Bookings already written for this session must
+    // not be written again — adopt them instead.
+    const existing = await Booking.find({ checkoutSessionId: String(session._id) }).select("_id").lean();
+    if (existing.length) {
+      payment.bookingCreated = true;
+      payment.createdBookingIds = existing.map((b) => String(b._id));
+      await payment.save();
+      return;
+    }
     await createBookingsFromCheckoutSession(session, payment);
   }
+}
+
+/**
+ * Brings one payment in line with Cashfree, whatever state it was left in.
+ * Shared by the webhook, the status poll and the background sweep
+ * (services/notificationScheduler.js), so a payment that is PAID at Cashfree
+ * can no longer stay unpaid here:
+ *
+ *  - PENDING here: ask Cashfree. PAID -> mark paid and apply; EXPIRED etc ->
+ *    FAILED; still open -> leave it.
+ *  - PAID here but never applied (bookingCreated false, not flagged for
+ *    settlement): apply it again. This is the case that used to be lost for
+ *    good — the webhook marked the payment PAID and THEN applied it, so an
+ *    error in applying (or a restart in between) left a paid payment whose
+ *    booking never showed the money, and every later webhook retry or poll
+ *    skipped it as "already processed".
+ *
+ * Safe to call repeatedly: applyPaidPayment is guarded by bookingCreated /
+ * per-item claims and (for checkouts) by the bookings already written.
+ * Returns the outcome, for logs and the repair script.
+ */
+export async function reconcilePayment(payment) {
+  if (payment.status === "PAID") {
+    if (payment.bookingCreated || payment.applyOutcome) return "already_applied";
+    await applyPaidPayment(payment);
+    return "applied_retry";
+  }
+  if (payment.status !== "PENDING") return "skipped";
+
+  const orderResponse = await cashfree.PGFetchOrder(payment.cfOrderId);
+  const orderStatus = orderResponse?.data?.order_status;
+
+  if (orderStatus === "PAID") {
+    payment.status = "PAID";
+    payment.paidAt = payment.paidAt || new Date();
+    await payment.save();
+    await applyPaidPayment(payment);
+    customerWhatsApp.paymentSucceeded(payment);
+    return "paid_applied";
+  }
+  if (["EXPIRED", "TERMINATED", "TERMINATION_REQUESTED"].includes(orderStatus)) {
+    payment.status = "FAILED";
+    payment.failureReason = `Cashfree order status: ${orderStatus}`;
+    await payment.save();
+    customerWhatsApp.paymentFailed(payment);
+    return "failed";
+  }
+  return "still_pending";
 }
 
 function isValidWebhookSignature(rawBody, timestamp, signature) {
@@ -679,8 +737,11 @@ export const handleCashfreeWebhook = async (req, res) => {
 
     if (["PAID", "FAILED"].includes(payment.status)) {
       // Already in a terminal state — a Cashfree webhook retry lands here
-      // harmlessly rather than reprocessing (e.g. double-crediting).
+      // harmlessly rather than reprocessing (e.g. double-crediting). A PAID
+      // payment that was never applied to its booking is the exception: the
+      // earlier attempt failed after marking it paid, so apply it now.
       await payment.save();
+      if (payment.status === "PAID") await reconcilePayment(payment);
       return res.status(200).json({ status: "SUCCESS", message: "Acknowledged (already processed)" });
     }
 
@@ -736,6 +797,15 @@ export const getPaymentStatus = async (req, res) => {
 
     const payment = await Payment.findOne({ _id: paymentId, customerId: req.customer._id });
     if (!payment) return res.status(404).json({ status: "FAILED", message: "Payment not found" });
+
+    if (payment.status === "PAID" && !payment.bookingCreated && !payment.applyOutcome) {
+      // Paid, but applying it to the booking failed earlier — try again.
+      try {
+        await reconcilePayment(payment);
+      } catch (applyError) {
+        console.error(`[getPaymentStatus] Re-applying paid payment ${payment._id} failed:`, applyError);
+      }
+    }
 
     if (payment.status === "PENDING") {
       try {
