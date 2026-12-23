@@ -243,10 +243,14 @@ export const browsePackages = async (req, res) => {
     // eventCategory's `^...$` exact match) since this is meant to match
     // substrings/partial words, not a value picked from a dropdown.
     // Keyword search — every meaningful word the customer typed must be found
-    // somewhere in the package (name, event types, about/included list, setups,
-    // items, add-ons or the vendor's business name). "car decoration" and "car"
-    // therefore both find car packages: generic words like "decoration" are
-    // dropped (see parseSearchTokens) rather than demanded as an exact phrase.
+    // in one of the package's identifying fields: name, event types, setup
+    // names/themes/structures, item names/types, add-on names, or the vendor's
+    // business name. "car decoration" and "car" therefore both find car
+    // packages: generic words like "decoration" are dropped (see
+    // parseSearchTokens) rather than demanded as an exact phrase.
+    // Free-text prose (the "included"/about list and setup/item descriptions)
+    // is deliberately NOT searched: vendors reuse boilerplate such as "…the
+    // ambiance of the room", so a search for "room" pulled in car-boot decor.
     const searchTokens = parseSearchTokens(q);
     if (searchTokens.length) {
       const vendorIdsByToken = await findVendorIdsByTokens(searchTokens);
@@ -258,14 +262,10 @@ export const browsePackages = async (req, res) => {
             { "step1_eventAndCrew.packageName": rx },
             { "step1_eventAndCrew.eventCategories": { $elemMatch: rx } },
             ...(vendorIds.length ? [{ vendorId: { $in: vendorIds } }] : []),
-            // "About" text is step2 `included`; setups/items/add-ons cover
-            // Decorator packages. A vendor type whose schema lacks a field
-            // just never matches on it.
-            { "step2_productsAndPricing.included": { $elemMatch: rx } },
+            // Setups/items/add-ons cover Decorator packages. A vendor type
+            // whose schema lacks a field just never matches on it.
             { "step2_productsAndPricing.setups.name": rx },
-            { "step2_productsAndPricing.setups.description": rx },
             { "step2_productsAndPricing.setups.decoratingWhat": rx },
-            { "step2_productsAndPricing.setups.referenceStyle": rx },
             { "step2_productsAndPricing.setups.partOfSetup": rx },
             { "step2_productsAndPricing.setups.themes": { $elemMatch: rx } },
             { "step2_productsAndPricing.setups.structures": { $elemMatch: rx } },
@@ -273,7 +273,6 @@ export const browsePackages = async (req, res) => {
             { "step2_productsAndPricing.setups.items.name": rx },
             { "step2_productsAndPricing.setups.items.itemType": rx },
             { "step2_productsAndPricing.setups.items.subCategory": rx },
-            { "step2_productsAndPricing.setups.items.description": rx },
             { "step2_productsAndPricing.addOns.name": rx },
             { "step2_productsAndPricing.addOns.category": rx },
             { "step2_productsAndPricing.addOns.subCategory": rx },
@@ -531,7 +530,10 @@ export const getPopularPackages = async (req, res) => {
       { $limit: Math.max(limit * 3, 30) },
     ]);
 
-    const rankedIds = ranked.map((r) => r._id);
+    // Imported/offline bookings carry a non-ObjectId packageId (e.g.
+    // "OFFLINE_IMPORT") — casting that in Package.find({_id:{$in}}) threw and
+    // 500'd the whole feed, so only real ObjectIds are looked up.
+    const rankedIds = ranked.map((r) => r._id).filter((id) => mongoose.Types.ObjectId.isValid(id));
     const visibleVendor = await visibleVendorIdClause();
     const rankedPackages = rankedIds.length
       ? await Package.find({ _id: { $in: rankedIds }, packageStatus: "Live", ...visibleVendor })

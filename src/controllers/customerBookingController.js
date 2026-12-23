@@ -75,6 +75,33 @@ const STATUS_BY_TAB = {
   cancelled: TERMINAL_STATUSES.filter((s) => s !== "Completed"),
 };
 
+// Tab filters. Status alone left finished events in Active, so the event date
+// decides too: a Confirmed booking whose event day has passed reads as
+// Completed (the scheduler's auto-complete only catches up after payment /
+// teardown), and a booking nobody answered before its event day passed reads
+// as Cancelled — it can no longer happen.
+const startOfToday = () => {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d;
+};
+const tabFilter = (tab, today = startOfToday()) => {
+  const preAcceptance = PRE_ACCEPTANCE_STATUSES;
+  const terminalCancelled = STATUS_BY_TAB.cancelled;
+  if (tab === "past") {
+    return { $or: [{ status: "Completed" }, { status: "Confirmed", eventDate: { $lt: today } }] };
+  }
+  if (tab === "cancelled") {
+    return { $or: [{ status: { $in: terminalCancelled } }, { status: { $in: preAcceptance }, eventDate: { $lt: today } }] };
+  }
+  return {
+    $or: [
+      { status: { $in: preAcceptance }, eventDate: { $not: { $lt: today } } },
+      { status: "Confirmed", eventDate: { $not: { $lt: today } } },
+    ],
+  };
+};
+
 // changeRequests/customizeRequests are included so the customer's booking
 // timeline can tell "the vendor said yes" from "the vendor said yes but
 // hasn't decided the changes I asked for" — the confirmation step must not
@@ -149,7 +176,8 @@ export const getBookings = async (req, res) => {
     const { tab, q, sort, page, limit } = req.query;
     const customerId = String(req.customer._id);
 
-    const query = { customerId, status: { $in: STATUS_BY_TAB[tab] } };
+    const today = startOfToday();
+    const query = { customerId, ...tabFilter(tab, today) };
 
     if (q) {
       const rx = { $regex: escapeRegex(q), $options: "i" };
@@ -165,7 +193,8 @@ export const getBookings = async (req, res) => {
       // rather than erroring, which is how this went unnoticed.
       const matchingVendors = await Vendor.find({ pocName: rx }).select("_id id").lean();
       const matchingVendorKeys = matchingVendors.flatMap((v) => [v.id, String(v._id)]).filter(Boolean);
-      query.$or = [{ bookingId: rx }, { eventType: rx }, { vendorId: { $in: matchingVendorKeys } }];
+      // $and: the tab filter above already uses $or.
+      query.$and = [{ $or: [{ bookingId: rx }, { eventType: rx }, { vendorId: { $in: matchingVendorKeys } }] }];
     }
 
     const sortMap = {
@@ -175,7 +204,7 @@ export const getBookings = async (req, res) => {
       amount_desc: { totalAmount: -1 },
     };
 
-    const [bookings, total, counts] = await Promise.all([
+    const [bookings, total, activeCount, pastCount, cancelledCount] = await Promise.all([
       Booking.find(query)
         .select(BOOKING_LIST_FIELDS)
         .sort(sortMap[sort] || sortMap.newest)
@@ -185,16 +214,12 @@ export const getBookings = async (req, res) => {
       Booking.countDocuments(query),
       // Counts ignore the search filter on purpose — tab badges reflect
       // the customer's WHOLE booking list, not the current search result.
-      Booking.aggregate([
-        { $match: { customerId } },
-        { $group: { _id: "$status", count: { $sum: 1 } } },
-      ]),
+      Booking.countDocuments({ customerId, ...tabFilter("active", today) }),
+      Booking.countDocuments({ customerId, ...tabFilter("past", today) }),
+      Booking.countDocuments({ customerId, ...tabFilter("cancelled", today) }),
     ]);
 
-    const countByStatus = Object.fromEntries(counts.map((c) => [c._id, c.count]));
-    const tabCounts = Object.fromEntries(
-      Object.entries(STATUS_BY_TAB).map(([tabName, statuses]) => [tabName, statuses.reduce((sum, s) => sum + (countByStatus[s] || 0), 0)])
-    );
+    const tabCounts = { active: activeCount, past: pastCount, cancelled: cancelledCount };
 
     // Vendors are resolved here rather than via .populate() — Booking.vendorId
     // is `type: String, ref: "Vendor"` but holds the Vendor's business-id
