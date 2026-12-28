@@ -1,4 +1,5 @@
 import { normalizePhone } from "../utils/phone.js";
+import { slotHasStarted } from "../utils/packageAvailability.js";
 
 /**
  * Phase 4 Step 17's "Validation before Continue" checks, pulled out of
@@ -44,6 +45,9 @@ export function computeLinesValidation(lines) {
     const errors = [];
     if (!l.eventDetails?.eventType) errors.push("eventType is missing");
     if (!l.eventDetails?.date) errors.push("date is missing");
+    else if (slotHasStarted(l.eventDetails.date, l.eventDetails.timeSlot)) {
+      errors.push("The selected date/time slot has already passed — choose a new date or slot");
+    }
     if (!l.eventDetails?.location) errors.push("location is missing");
     return { lineId: l._id, valid: errors.length === 0, errors };
   });
