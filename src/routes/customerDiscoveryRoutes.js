@@ -9,6 +9,7 @@ import {
   getPackageGroupVariants,
   getPackageReviews,
   getPackageServiceability,
+  getPackageCancellationSchedule,
   getPackageSlots,
   getPopularPackages,
   getPackagesByTopEventTypes,
@@ -355,6 +356,21 @@ router.get("/packages/:packageId/slots", publicBrowseLimiter, validateRequest(pa
 // always failed, and nothing anywhere ever blocked a booking from an
 // unserviced location as a result.
 router.get("/packages/:packageId/serviceability", publicBrowseLimiter, getPackageServiceability);
+
+/**
+ * @openapi
+ * /api/customer/packages/{packageId}/cancellation-schedule:
+ *   get:
+ *     summary: Refund tiers by cancellation date for a package and event date, from the cancellation engine (no booking needed)
+ *     parameters:
+ *       - { in: path, name: packageId, required: true, schema: { type: string } }
+ *       - { in: query, name: eventDate, required: true, schema: { type: string, example: "2027-02-14" } }
+ *     responses:
+ *       200: { description: "{ schedule: { tiers: [{ refundPercent, chargePercent, validFrom, validUntil, ... }] } }" }
+ *       400: { description: Invalid packageId or eventDate }
+ *       404: { description: Package not found or not Live }
+ */
+router.get("/packages/:packageId/cancellation-schedule", publicBrowseLimiter, getPackageCancellationSchedule);
 
 /**
  * @swagger

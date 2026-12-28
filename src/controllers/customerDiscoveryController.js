@@ -14,6 +14,7 @@ import { resolveVendorForPackage } from "../utils/resolveVendor.js";
 import { buildGroupFilter, normalizeGroupId } from "../utils/packageGroup.js";
 import { groupAnchor, isSameVendor, loadGroupVariants } from "../services/packageVariantService.js";
 import { getPackageBasePrice } from "../utils/packagePrice.js";
+import { buildCancellationSchedule } from "../services/policy/cancellationScheduleService.js";
 import { computeQuoteForLines } from "../services/cartPricingService.js";
 import { pickPackagesByEventType } from "../utils/eventTypeRanking.js";
 import { getLiveEventCategories } from "../utils/liveEventCategoriesCache.js";
@@ -1914,3 +1915,39 @@ function vendorTypePattern(vendorType) {
 function escapeRegex(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+/**
+ * GET /packages/:packageId/cancellation-schedule?eventDate=YYYY-MM-DD
+ *
+ * Refund tiers for a package before anything is booked, produced by the
+ * cancellation engine (see services/policy/cancellationScheduleService.js).
+ */
+export const getPackageCancellationSchedule = async (req, res) => {
+  try {
+    const { packageId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(packageId)) {
+      return res.status(400).json({ status: "FAILED", message: "Invalid packageId" });
+    }
+    const raw = String(req.query?.eventDate || "");
+    const eventDate = /^\d{4}-\d{2}-\d{2}/.test(raw) ? new Date(raw.slice(0, 10) + "T00:00:00.000Z") : null;
+    if (!eventDate || Number.isNaN(eventDate.getTime())) {
+      return res.status(400).json({ status: "FAILED", message: "eventDate (YYYY-MM-DD) is required" });
+    }
+
+    const pkg = await Package.findOne({ _id: packageId, packageStatus: "Live", ...(await visibleVendorIdClause()) })
+      .select("vendorType step3_policiesAndCharges.policyProfile")
+      .lean();
+    if (!pkg) {
+      return res.status(404).json({ status: "FAILED", message: "Package not found or not currently available" });
+    }
+
+    const schedule = await buildCancellationSchedule({
+      vendorType: pkg.vendorType,
+      policyProfile: pkg.step3_policiesAndCharges?.policyProfile ?? null,
+      eventDate,
+    });
+    return res.status(200).json({ status: "SUCCESS", packageId, schedule });
+  } catch (error) {
+    return res.status(500).json({ status: "ERROR", message: "Failed to build cancellation schedule", error: error.message });
+  }
+};
