@@ -221,7 +221,7 @@ const resolveTarget = async (vendorIdRaw, packageId) => {
  * phone-only account the OTP login creates, so the customer's first login
  * lands on it and sees the booking.
  */
-const findOrCreateCustomer = async ({ name, phone, email }) => {
+export const findOrCreateCustomer = async ({ name, phone, email }) => {
   const canonical = normalizePhone(phone);
   if (!canonical) return null;
   let customer = await Customer.findOne({ phone: canonical });
