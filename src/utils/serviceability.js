@@ -240,3 +240,32 @@ export function describeVendorAreas(serviceAreas) {
     areas,
   };
 }
+
+const LOCATION_MESSAGES = {
+  PINCODE_REQUIRED: "Add the event's 6-digit pincode, or pick one of the vendor's areas, so the location can be checked",
+  OUTSIDE_SERVICE_REGION: "Eventory doesn't serve this pincode. It covers Delhi, Gurugram, Faridabad, Noida, Greater Noida and Ghaziabad",
+  VENDOR_DOES_NOT_SERVE_AREA: "This vendor doesn't serve this location",
+};
+
+/**
+ * Whether a vendor serves a typed location, by the pincode in it. Text with no
+ * pincode passes only when it is exactly one of the vendor's own areas ("Golf
+ * Course Road, Gurugram"), since many of those match no pincode by name.
+ */
+export function checkVendorLocation(text, vendorServiceAreas) {
+  const pincode = extractPincode(text);
+  if (pincode) {
+    const { serviceable, reason, basis } = checkServiceability(pincode, vendorServiceAreas);
+    return { serviceable, reason, basis, message: LOCATION_MESSAGES[reason] ?? null };
+  }
+  const named = normalizeServiceAreas(vendorServiceAreas).flatMap(({ area, sublocalities }) =>
+    sublocalities.length ? sublocalities.map((s) => `${s}, ${area}`) : [area]
+  );
+  // Stored area names say Gurgaon, the rest of the site says Gurugram.
+  const key = (value) => norm(value).replace(/\bgurgaon\b/g, "gurugram");
+  const typed = key(text);
+  if (typed && named.some((name) => key(name) === typed)) {
+    return { serviceable: true, reason: null, basis: "SERVICE_AREA_MATCH", message: null };
+  }
+  return { serviceable: false, reason: "PINCODE_REQUIRED", basis: null, message: LOCATION_MESSAGES.PINCODE_REQUIRED };
+}

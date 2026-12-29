@@ -339,7 +339,7 @@ const LIST_SORT_FIELDS = ["createdAt", "eventDate"];
  * contains `raw` (case-insensitive). An unmatched input leaves just `raw`
  * itself, which matches no booking.
  */
-const vendorRefsFor = async (raw, { fuzzy = false } = {}) => {
+export const vendorRefsFor = async (raw, { fuzzy = false } = {}) => {
   const refs = new Set([raw]);
   const addVendor = (vendor) => {
     if (vendor.id) refs.add(vendor.id);
