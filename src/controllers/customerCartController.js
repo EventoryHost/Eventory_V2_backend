@@ -8,12 +8,15 @@ import { computeAvailability, validateTimeSlotSelection } from "../utils/package
 import { round2 } from "../utils/money.js";
 import { buildLineSnapshot } from "../utils/packageSnapshot.js";
 import { computeCartQuote, computeUnselectedCartLines } from "../services/cartPricingService.js";
-import { resolveVendorRefId } from "../utils/resolveVendor.js";
+import { resolveVendorForPackage, resolveVendorRefId } from "../utils/resolveVendor.js";
 import { getEffectivePackagePrice } from "../utils/packagePrice.js";
 import { recordCommercialEvent } from "../services/commercial/commercialEvents.js";
 import { hiddenVendorKeys, visibleVendorIdClause } from "../utils/customerVisibility.js";
 import Coupon from "../models/Coupon.js";
 import { evaluateCoupon } from "./couponController.js";
+import { recordCartHistory } from "../services/cartHistoryService.js";
+import { cartLineSubtotal } from "../utils/cartLineSubtotal.js";
+import { checkVendorLocation } from "../utils/serviceability.js";
 
 /**
  * Cart CRUD — Phase 3 Step 13. Every route runs behind identifyCartOwner
@@ -34,7 +37,7 @@ async function findExistingCart(req) {
 
 // Find-or-create — used by every mutating route. Returns { cart, mintedGuestId }
 // so the controller can tell the client about a brand-new guest identity.
-async function getOrCreateCart(req) {
+export async function getOrCreateCart(req) {
   let cart = await findExistingCart(req);
   let mintedGuestId = null;
 
@@ -108,11 +111,7 @@ async function buildCartPayload(cart) {
         });
       }
 
-      const lineTotal = round2(
-        (item.packageSnapshot?.price || 0) * item.quantity +
-          (item.selectedAddOns || []).reduce((sum, a) => sum + a.price * a.quantity, 0) +
-          (item.selectedItems || []).filter((s) => s.isChargeable).reduce((sum, s) => sum + (s.price || 0), 0)
-      );
+      const lineTotal = cartLineSubtotal(item);
 
       return {
         ...item,
@@ -254,97 +253,130 @@ export const getCartQuote = async (req, res) => {
 };
 
 /**
- * @desc Add a package to the cart. Blocks only on hard-invalid input
+ * Adds a package to a cart. Blocks only on hard-invalid input
  * (package not Live, guest count outside the package's own capacity range)
  * — a Blocked/Booked date is surfaced via GET's revalidation, not blocked
  * at add-time (same "best-effort, non-authoritative" philosophy as the
  * PDP). Duplicate packageId adds are ALLOWED (e.g. the same caterer package
  * booked twice for two sub-events) — no uniqueness constraint here, unlike
  * Wishlist's one-save-per-item rule.
+ *
+ * Shared by the customer's own add (addCartItem) and the admin portal's
+ * (adminCartController). `resolveCart` runs only once the package has passed
+ * its checks, so a rejected add never creates a cart or an account.
+ * `checkSlot` also rejects a date/slot the package doesn't offer, and
+ * `checkLocation` a location its vendor doesn't serve.
+ * Returns { cart, item, mintedGuestId } or { error: { code, status, message } }.
+ */
+export async function createCartItem(input, resolveCart, { checkSlot = false, checkLocation = false, eventMeta = null } = {}) {
+  const {
+    packageId,
+    eventType,
+    guests,
+    date,
+    timeSlot,
+    location,
+    selectedAddOns,
+    selectedItems,
+    customizeRequests,
+    colourPreferences,
+    specialRequest,
+    noteAttachments,
+    quantity,
+  } = input;
+
+  // .lean() matters here beyond the usual perf reason: ANOTHER layer of
+  // the same real bug (see the vendorId comment below) — Mongoose
+  // silently casts an un-castable vendorId to `undefined` while
+  // hydrating a full Document (even with no populate involved at all),
+  // but preserves the real raw stored value on a plain lean() object.
+  // Confirmed via direct testing while building this fix (testsuite.pdf).
+  const pkg = await Package.findOne({ _id: packageId, packageStatus: "Live", ...(await visibleVendorIdClause()) }).lean();
+  if (!pkg) {
+    return { error: { code: 404, status: "FAILED", message: "Package not found or not currently available" } };
+  }
+
+  const cap = pkg.step1_eventAndCrew?.capacity || {};
+  if (guests !== undefined) {
+    const withinCapacity = (cap.minGuests == null || guests >= cap.minGuests) && (cap.maxGuests == null || guests <= cap.maxGuests);
+    if (!withinCapacity) {
+      return {
+        error: {
+          code: 400,
+          status: "FAILED",
+          message: `Guest count must be between ${cap.minGuests ?? 0} and ${cap.maxGuests ?? "unlimited"} for this package`,
+        },
+      };
+    }
+  }
+
+  if (checkSlot) {
+    const slotCheck = await validateTimeSlotSelection(pkg, date, timeSlot);
+    if (!slotCheck.ok) return { error: { code: 400, status: "FAILED", message: slotCheck.message } };
+  }
+
+  if (checkLocation) {
+    const vendor = await resolveVendorForPackage(pkg.vendorId, "_id id serviceAreas");
+    const check = checkVendorLocation(location, vendor?.serviceAreas);
+    if (!check.serviceable) return { error: { code: 400, status: "FAILED", message: check.message } };
+  }
+
+  // Never copy pkg.vendorId forward verbatim: it holds the public
+  // "VEN..." id on most packages and a legacy Mongo _id on the rest, and
+  // a cart item saved with the wrong one propagates through checkout into
+  // a Booking its own vendor can never see. resolveVendorRefId normalises
+  // both to the public id — the shape every vendor-side query filters on.
+  // See src/utils/resolveVendor.js for the full write-up.
+  const resolvedVendorId = await resolveVendorRefId(pkg.vendorId);
+  if (!resolvedVendorId) {
+    return { error: { code: 500, status: "ERROR", message: "This package's vendor could not be resolved — cannot add to cart" } };
+  }
+
+  const { cart, mintedGuestId } = await resolveCart();
+
+  const item = await CartItem.create({
+    cartId: cart._id,
+    vendorId: resolvedVendorId,
+    packageId: pkg._id,
+    // CartItem's snapshot has no deliverables field — those are frozen when
+    // the checkout line is built from this item.
+    packageSnapshot: buildLineSnapshot(pkg, { withDeliverables: false }),
+    eventDetails: {
+      eventType: eventType || null,
+      date: date || null,
+      timeSlot: timeSlot || null,
+      guestCount: guests || null,
+      location: location || null,
+    },
+    selectedAddOns: selectedAddOns || [],
+    selectedItems: selectedItems || [],
+    customizeRequests: customizeRequests || [],
+    colourPreferences: colourPreferences || [],
+    specialRequest: specialRequest || "",
+    noteAttachments: noteAttachments || [],
+    quantity,
+  });
+  recordCommercialEvent("CART_ADD", {
+    customerId: cart.customerId,
+    guestId: cart.guestId,
+    packageId: pkg._id,
+    vendorId: resolvedVendorId,
+    eventDate: date || null,
+    price: item.packageSnapshot?.price ?? null,
+    meta: eventMeta,
+  });
+  await recordCartHistory([item], cart.customerId, eventMeta?.source === "admin" ? "Admin" : "Customer");
+
+  return { cart, item, mintedGuestId };
+}
+
+/**
+ * @desc Add a package to the requester's cart — see createCartItem.
  */
 export const addCartItem = async (req, res) => {
   try {
-    const {
-      packageId,
-      eventType,
-      guests,
-      date,
-      timeSlot,
-      location,
-      selectedAddOns,
-      selectedItems,
-      customizeRequests,
-      colourPreferences,
-      specialRequest,
-      noteAttachments,
-      quantity,
-    } = req.body;
-
-    // .lean() matters here beyond the usual perf reason: ANOTHER layer of
-    // the same real bug (see the vendorId comment below) — Mongoose
-    // silently casts an un-castable vendorId to `undefined` while
-    // hydrating a full Document (even with no populate involved at all),
-    // but preserves the real raw stored value on a plain lean() object.
-    // Confirmed via direct testing while building this fix (testsuite.pdf).
-    const pkg = await Package.findOne({ _id: packageId, packageStatus: "Live", ...(await visibleVendorIdClause()) }).lean();
-    if (!pkg) {
-      return res.status(404).json({ status: "FAILED", message: "Package not found or not currently available" });
-    }
-
-    const cap = pkg.step1_eventAndCrew?.capacity || {};
-    if (guests !== undefined) {
-      const withinCapacity = (cap.minGuests == null || guests >= cap.minGuests) && (cap.maxGuests == null || guests <= cap.maxGuests);
-      if (!withinCapacity) {
-        return res.status(400).json({
-          status: "FAILED",
-          message: `Guest count must be between ${cap.minGuests ?? 0} and ${cap.maxGuests ?? "unlimited"} for this package`,
-        });
-      }
-    }
-
-    // Never copy pkg.vendorId forward verbatim: it holds the public
-    // "VEN..." id on most packages and a legacy Mongo _id on the rest, and
-    // a cart item saved with the wrong one propagates through checkout into
-    // a Booking its own vendor can never see. resolveVendorRefId normalises
-    // both to the public id — the shape every vendor-side query filters on.
-    // See src/utils/resolveVendor.js for the full write-up.
-    const resolvedVendorId = await resolveVendorRefId(pkg.vendorId);
-    if (!resolvedVendorId) {
-      return res.status(500).json({ status: "ERROR", message: "This package's vendor could not be resolved — cannot add to cart" });
-    }
-
-    const { cart, mintedGuestId } = await getOrCreateCart(req);
-
-    const item = await CartItem.create({
-      cartId: cart._id,
-      vendorId: resolvedVendorId,
-      packageId: pkg._id,
-      // CartItem's snapshot has no deliverables field — those are frozen when
-      // the checkout line is built from this item.
-      packageSnapshot: buildLineSnapshot(pkg, { withDeliverables: false }),
-      eventDetails: {
-        eventType: eventType || null,
-        date: date || null,
-        timeSlot: timeSlot || null,
-        guestCount: guests || null,
-        location: location || null,
-      },
-      selectedAddOns: selectedAddOns || [],
-      selectedItems: selectedItems || [],
-      customizeRequests: customizeRequests || [],
-      colourPreferences: colourPreferences || [],
-      specialRequest: specialRequest || "",
-      noteAttachments: noteAttachments || [],
-      quantity,
-    });
-    recordCommercialEvent("CART_ADD", {
-      customerId: cart.customerId,
-      guestId: cart.guestId,
-      packageId: pkg._id,
-      vendorId: resolvedVendorId,
-      eventDate: date || null,
-      price: item.packageSnapshot?.price ?? null,
-    });
+    const { error, cart, item, mintedGuestId } = await createCartItem(req.body, () => getOrCreateCart(req));
+    if (error) return res.status(error.code).json({ status: error.status, message: error.message });
 
     const payload = await buildCartPayload(cart);
     if (mintedGuestId) res.setHeader("X-Guest-Cart-Id", mintedGuestId);
@@ -610,7 +642,9 @@ export const mergeGuestCart = async (req, res) => {
 
     const { cart: customerCart } = await getOrCreateCart(req);
 
+    const guestItems = await CartItem.find({ cartId: guestCart._id }).lean();
     await CartItem.updateMany({ cartId: guestCart._id }, { $set: { cartId: customerCart._id } });
+    await recordCartHistory(guestItems, customerCart.customerId, "Customer");
     // Keep the customer's own coupon/note if they already had one; only
     // adopt the guest cart's if the customer cart doesn't have its own yet.
     if (!customerCart.coupon && guestCart.coupon) customerCart.coupon = guestCart.coupon;

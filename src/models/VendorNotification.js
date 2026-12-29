@@ -46,6 +46,8 @@ export const NOTIFICATION_TARGET_KINDS = [
   "none",
 ];
 
+export const NOTIFICATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
 const TargetSchema = new mongoose.Schema(
   {
     kind: { type: String, enum: NOTIFICATION_TARGET_KINDS, default: "none" },
@@ -106,6 +108,13 @@ VendorNotificationSchema.index({ vendorId: 1, "target.id": 1, needsAction: 1 });
 VendorNotificationSchema.index(
   { vendorId: 1, dedupeKey: 1 },
   { unique: true, partialFilterExpression: { dedupeKey: { $type: "string" } } }
+);
+VendorNotificationSchema.index(
+  { createdAt: 1 },
+  {
+    expireAfterSeconds: NOTIFICATION_RETENTION_MS / 1000,
+    partialFilterExpression: { needsAction: false },
+  }
 );
 
 export default mongoose.model("VendorNotification", VendorNotificationSchema);

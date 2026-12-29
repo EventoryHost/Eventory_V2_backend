@@ -1,4 +1,4 @@
-import Booking, { slotOccupyingFilter } from "../models/Booking.js";
+import Booking, { eventStartOf, slotOccupyingFilter } from "../models/Booking.js";
 import { utcDayRange } from "./dateRange.js";
 import { resolveVendorRefId } from "./resolveVendor.js";
 
@@ -23,6 +23,13 @@ import { resolveVendorRefId } from "./resolveVendor.js";
  */
 export async function computeAvailability(pkg, { date, guests, time, timeSlot }) {
   const availability = {};
+
+  // A slot that has already started can't be booked, however it got here: a
+  // cart item or checkout line keeps the date/slot the customer picked days
+  // ago, and nothing else below looks at the clock.
+  if (date) {
+    availability.slotStarted = slotHasStarted(date, timeSlot);
+  }
 
   if (guests !== undefined) {
     const cap = pkg.step1_eventAndCrew?.capacity || {};
@@ -114,6 +121,7 @@ export async function computeAvailability(pkg, { date, guests, time, timeSlot })
   // signals are still null/Unknown, overall stays null rather than a false
   // "yes".
   const checks = [
+    availability.slotStarted === undefined ? undefined : !availability.slotStarted,
     availability.withinCapacity,
     availability.calendarStatus ? availability.calendarStatus !== "Blocked" && availability.calendarStatus !== "Booked" : undefined,
     availability.matchesWeeklyAvailability,
@@ -123,6 +131,20 @@ export async function computeAvailability(pkg, { date, guests, time, timeSlot })
   availability.overall = checks.length === 0 ? null : checks.every((v) => v === true) ? true : checks.some((v) => v === false) ? false : null;
 
   return availability;
+}
+
+/**
+ * Whether the chosen slot has begun, in IST: the slot's start on the event
+ * day, or — with no slot, or one that doesn't parse — the end of that day.
+ * `date` is the date-only value stored on cart items and checkout lines.
+ */
+export function slotHasStarted(date, timeSlot, now = new Date()) {
+  if (!date) return false;
+  const m = String(timeSlot || "").match(/^\s*(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\s*$/);
+  const start = m
+    ? eventStartOf({ eventDate: date, startTime: m[1] })
+    : new Date(eventStartOf({ eventDate: date }).getTime() + MINUTES_IN_DAY * 60 * 1000);
+  return new Date(now).getTime() >= start.getTime();
 }
 
 // "HH:MM - HH:MM" (the slots endpoint's `value`) -> minutes, or null.
@@ -158,6 +180,7 @@ export async function validateTimeSlotSelection(pkg, date, timeSlot) {
   const norm = (v) => { const r = parseSlotValue(v); return r ? r.s + "-" + r.e : String(v); };
   const match = offered.slots.find((sl) => norm(sl.value) === norm(timeSlot));
   if (!match) return { ok: false, message: "Selected time slot is not offered for this package on that date" };
+  if (match.started) return { ok: false, message: "Selected time slot has already started — pick a later slot or date" };
   if (!match.available) return { ok: false, message: "Selected time slot is already booked" };
   return { ok: true };
 }
@@ -248,6 +271,10 @@ export async function computeSlotsForDate(pkg, date) {
   const workMode = settings.workMode || "FULL_DAY";
   const result = { date: start.toISOString().slice(0, 10), workMode, dayAvailable: true, reason: null, slots: [] };
 
+  if (slotHasStarted(date, null)) {
+    return { ...result, dayAvailable: false, reason: "DATE_PASSED" };
+  }
+
   const calendarEntry = (pkg.availabilityCalendar || []).find((e) => {
     const d = new Date(e.date);
     return d >= start && d < end;
@@ -311,12 +338,15 @@ export async function computeSlotsForDate(pkg, date) {
       const startTime = slot.startTime || minutesToLabel(slot.s);
       const endTime = slot.endTime || minutesToLabel(slot.e);
       const overlapping = booked.filter((b) => b.s < slot.e && b.e > slot.s).length;
+      const value = `${minutesToHHMM(slot.s)} - ${minutesToHHMM(slot.e)}`;
+      const started = slotHasStarted(date, value);
       return {
         startTime,
         endTime,
         label: `${startTime} - ${endTime}`,
-        value: `${minutesToHHMM(slot.s)} - ${minutesToHHMM(slot.e)}`,
-        available: overlapping < simultaneous,
+        value,
+        available: !started && overlapping < simultaneous,
+        started,
         sortKey: slot.s,
       };
     })
@@ -325,7 +355,7 @@ export async function computeSlotsForDate(pkg, date) {
 
   if (result.slots.length && result.slots.every((sl) => !sl.available)) {
     result.dayAvailable = false;
-    result.reason = "ALL_SLOTS_BOOKED";
+    result.reason = result.slots.every((sl) => sl.started) ? "ALL_SLOTS_PASSED" : "ALL_SLOTS_BOOKED";
   }
   return result;
 }

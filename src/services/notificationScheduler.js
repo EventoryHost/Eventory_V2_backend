@@ -1,5 +1,5 @@
 import Booking, { eventEndOf, eventStartOf } from "../models/Booking.js";
-import VendorNotification from "../models/VendorNotification.js";
+import VendorNotification, { NOTIFICATION_RETENTION_MS } from "../models/VendorNotification.js";
 import {
   contextFromDeal,
   dateLabel,
@@ -48,6 +48,10 @@ const PAYMENT_REMINDER_MAX = 3;
 
 const ACK_PENDING_STATUSES = ["NewBooking", "Viewed"];
 const DEAD_STATUSES = ["Declined", "Cancelled"];
+
+// Past this age the sent row may already be deleted, so its dedupeKey no
+// longer proves the reminder went out.
+const pastRetention = (since, now) => now - since >= NOTIFICATION_RETENTION_MS;
 
 /**
  * Sends one reminder unless it already went out. A newer reminder of the
@@ -116,6 +120,7 @@ async function paymentsOverdue(now) {
   let sent = 0;
   for (const booking of bookings) {
     for (const milestone of overdueMilestones(booking, now)) {
+      if (pastRetention(chaseFrom(booking, milestone), now)) continue;
       const round = Math.min(
         Math.floor((now - chaseFrom(booking, milestone)) / PAYMENT_REMINDER_EVERY),
         PAYMENT_REMINDER_MAX - 1
@@ -185,7 +190,7 @@ async function requestsPending(now) {
     const pending = (booking.dayRequests || []).filter((r) => r.status === "Pending");
     if (pending.length) open.push(booking.bookingId);
     for (const request of pending) {
-      if (!request.addedAt || request.addedAt > cutoff) continue;
+      if (!request.addedAt || request.addedAt > cutoff || pastRetention(request.addedAt, now)) continue;
       const sentNow = await remind("eventDay.requestPending", booking, {
         requestText: request.text,
         dedupeKey: `eventDay.requestPending:${booking.bookingId}:${request._id}`,
