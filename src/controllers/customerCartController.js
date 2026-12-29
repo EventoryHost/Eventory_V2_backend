@@ -8,12 +8,15 @@ import { computeAvailability, validateTimeSlotSelection } from "../utils/package
 import { round2 } from "../utils/money.js";
 import { buildLineSnapshot } from "../utils/packageSnapshot.js";
 import { computeCartQuote, computeUnselectedCartLines } from "../services/cartPricingService.js";
-import { resolveVendorRefId } from "../utils/resolveVendor.js";
+import { resolveVendorForPackage, resolveVendorRefId } from "../utils/resolveVendor.js";
 import { getEffectivePackagePrice } from "../utils/packagePrice.js";
 import { recordCommercialEvent } from "../services/commercial/commercialEvents.js";
 import { hiddenVendorKeys, visibleVendorIdClause } from "../utils/customerVisibility.js";
 import Coupon from "../models/Coupon.js";
 import { evaluateCoupon } from "./couponController.js";
+import { recordCartHistory } from "../services/cartHistoryService.js";
+import { cartLineSubtotal } from "../utils/cartLineSubtotal.js";
+import { checkVendorLocation } from "../utils/serviceability.js";
 
 /**
  * Cart CRUD — Phase 3 Step 13. Every route runs behind identifyCartOwner
@@ -108,11 +111,7 @@ async function buildCartPayload(cart) {
         });
       }
 
-      const lineTotal = round2(
-        (item.packageSnapshot?.price || 0) * item.quantity +
-          (item.selectedAddOns || []).reduce((sum, a) => sum + a.price * a.quantity, 0) +
-          (item.selectedItems || []).filter((s) => s.isChargeable).reduce((sum, s) => sum + (s.price || 0), 0)
-      );
+      const lineTotal = cartLineSubtotal(item);
 
       return {
         ...item,
@@ -265,10 +264,11 @@ export const getCartQuote = async (req, res) => {
  * Shared by the customer's own add (addCartItem) and the admin portal's
  * (adminCartController). `resolveCart` runs only once the package has passed
  * its checks, so a rejected add never creates a cart or an account.
- * `checkSlot` also rejects a date/slot the package doesn't offer.
+ * `checkSlot` also rejects a date/slot the package doesn't offer, and
+ * `checkLocation` a location its vendor doesn't serve.
  * Returns { cart, item, mintedGuestId } or { error: { code, status, message } }.
  */
-export async function createCartItem(input, resolveCart, { checkSlot = false, eventMeta = null } = {}) {
+export async function createCartItem(input, resolveCart, { checkSlot = false, checkLocation = false, eventMeta = null } = {}) {
   const {
     packageId,
     eventType,
@@ -315,6 +315,12 @@ export async function createCartItem(input, resolveCart, { checkSlot = false, ev
     if (!slotCheck.ok) return { error: { code: 400, status: "FAILED", message: slotCheck.message } };
   }
 
+  if (checkLocation) {
+    const vendor = await resolveVendorForPackage(pkg.vendorId, "_id id serviceAreas");
+    const check = checkVendorLocation(location, vendor?.serviceAreas);
+    if (!check.serviceable) return { error: { code: 400, status: "FAILED", message: check.message } };
+  }
+
   // Never copy pkg.vendorId forward verbatim: it holds the public
   // "VEN..." id on most packages and a legacy Mongo _id on the rest, and
   // a cart item saved with the wrong one propagates through checkout into
@@ -359,6 +365,7 @@ export async function createCartItem(input, resolveCart, { checkSlot = false, ev
     price: item.packageSnapshot?.price ?? null,
     meta: eventMeta,
   });
+  await recordCartHistory([item], cart.customerId, eventMeta?.source === "admin" ? "Admin" : "Customer");
 
   return { cart, item, mintedGuestId };
 }
@@ -635,7 +642,9 @@ export const mergeGuestCart = async (req, res) => {
 
     const { cart: customerCart } = await getOrCreateCart(req);
 
+    const guestItems = await CartItem.find({ cartId: guestCart._id }).lean();
     await CartItem.updateMany({ cartId: guestCart._id }, { $set: { cartId: customerCart._id } });
+    await recordCartHistory(guestItems, customerCart.customerId, "Customer");
     // Keep the customer's own coupon/note if they already had one; only
     // adopt the guest cart's if the customer cart doesn't have its own yet.
     if (!customerCart.coupon && guestCart.coupon) customerCart.coupon = guestCart.coupon;
