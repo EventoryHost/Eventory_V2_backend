@@ -273,6 +273,7 @@ const PackageSchema = new mongoose.Schema(
         photographers: { type: Number, default: 0 },
         videographers: { type: Number, default: 0 },
         otherAssistants: { type: Number, default: 0 },
+        otherRoles: { type: String, trim: true },
         editors: { type: Number, default: 0 },
       },
     },

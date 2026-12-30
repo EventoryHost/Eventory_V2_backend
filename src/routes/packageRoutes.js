@@ -474,7 +474,7 @@ router.get("/vendor/:vendorId", requireVendor(ownerFromParam("vendorId")), getVe
  *         "tastingSession": true
  *       }
  *       ```
- *       PAV adds: `crewBreakdown: { photographers, videographers, otherAssistants, editors }`
+ *       PAV adds: `crewBreakdown: { photographers, videographers, otherAssistants, otherRoles (optional free text), editors }`
  *       DJArtist adds: `audienceCapacity, performers, supportingCrew, visitingIncluded`
  *       MakeupArtist adds: `durationPerPerson, durationOfSetup, trialOffered, parallelServicingPossible`
  *       VenueProvider adds: `venueAddress`
