@@ -1,5 +1,6 @@
 import fs from "fs";
 import { flattenServiceAreas, normalizeServiceAreas } from "./serviceAreas.js";
+import { SERVICE_AREAS } from "../data/serviceLocalities.js";
 
 /**
  * Location serviceability — the PDP's "is this vendor available at my
@@ -99,53 +100,178 @@ export function listServiceableCities() {
 // nothing to a customer, so they are dropped from what is shown and matched.
 const cleanAreaName = (area) => String(area).replace(/\s+(?:B\.?\s?O|S\.?\s?O|H\.?\s?O|G\.?\s?P\.?\s?O)\.?$/i, "").trim();
 
-const LOCATION_INDEX = Object.entries(PINCODES).flatMap(([pincode, info]) =>
-  [...new Set(info.areas.map(cleanAreaName))].filter(Boolean).map((area) => ({
+// ---------------------------------------------------------------------------
+// Typeahead search.
+//
+// The pincode dataset only holds post-office names, written in postal
+// shorthand ("Sec 128 Noida", "Sec37 Noida", "Alpha Greater Noida"). Typing
+// what a customer actually says ("greater noida sector 4", "greater noida
+// west") matched none of them, because the old search needed the whole query
+// to appear as one contiguous string inside one post-office name. Three fixes:
+//   1. Normalise both sides the same way ("sec-37" / "sec37" / "sector 37").
+//   2. Match word by word instead of as one string: every typed word must
+//      start some word of the row's name, city or district, in any order.
+//   3. Add what customers say but post offices never are: the curated
+//      localities vendors serve (Greater Noida West, Gaur City, ...) and
+//      "<city> sector N" for sectors with no post office of their own. Those
+//      carry their nearest dataset pincode and are marked `approximate`.
+// Places no dataset can know (a homestay, a society) are handled by the
+// geocoder fallback in utils/locationSearch.js.
+// ---------------------------------------------------------------------------
+
+const expandShorthand = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/\bsec(?:tor)?\.?\s*-?\s*(\d+)/g, "sector $1")
+    .replace(/\bsec\.?(?=\s|$)/g, "sector")
+    .replace(/\bphase\s*-?\s*(\d+)/g, "phase $1");
+const normSearch = (s) => norm(expandShorthand(s));
+
+// Names customers use that are not post-office names (or not under the name
+// they use) -> the dataset pincode that covers them best.
+const SEARCH_ALIASES = [
+  { area: "Greater Noida West", also: "noida extension gaur city bisrakh", pincode: "201306" },
+  { area: "Noida Extension", also: "greater noida west gaur city", pincode: "201306" },
+  { area: "Gaur City", also: "greater noida west noida extension", pincode: "201318" },
+  { area: "Knowledge Park", also: "greater noida", pincode: "201310" },
+  { area: "Pari Chowk", also: "greater noida", pincode: "201310" },
+  { area: "Jaypee Wish Town", also: "noida sector 128", pincode: "201304" },
+];
+
+const CITY_ANCHORS = {
+  noida: { pincode: "201301", label: "Noida" },
+  "greater noida": { pincode: "201310", label: "Greater Noida" },
+  gurgaon: { pincode: "122001", label: "Gurugram" },
+  gurugram: { pincode: "122001", label: "Gurugram" },
+  faridabad: { pincode: "121001", label: "Faridabad" },
+  ghaziabad: { pincode: "201001", label: "Ghaziabad" },
+};
+
+// Postal shorthand reads oddly to customers: "Sec41 Noida" -> "Sector 41 Noida".
+const prettyArea = (area) => String(area).replace(/\bsec\.?\s*-?\s*0*(\d+)/i, "Sector $1");
+
+const buildRow = (pincode, rawArea, { approximate = false, also = "" } = {}) => {
+  const info = PINCODES[pincode];
+  if (!info) return null;
+  const area = prettyArea(rawArea);
+  const city = cityOf(info);
+  const district = districtDisplayLabel(info);
+  const areaNorm = normSearch(area);
+  const extraNorm = normSearch(`${city} ${district} ${also} ${info.district === "GAUTAM BUDDHA NAGAR" ? "greater noida gb nagar" : ""}`);
+  return {
     pincode,
     area,
-    areaNorm: norm(area),
-    city: cityOf(info),
-    district: districtDisplayLabel(info),
-  }))
+    areaNorm,
+    areaTokens: areaNorm.split(" "),
+    allTokens: `${areaNorm} ${extraNorm}`.split(" "),
+    city,
+    district,
+    approximate,
+  };
+};
+
+// The vendor-facing curated localities (Indirapuram, Gaur City, Hauz Khas ...) are
+// what customers search by, but most are not post-office names. Each takes the
+// dataset pincode whose post offices mention it, else its area's main pincode.
+const AREA_ANCHOR_PINCODE = {
+  gurgaon: "122001", faridabad: "121001", ghaziabad: "201001", noida: "201301", "greater noida": "201310",
+  "central delhi": "110005", "south delhi": "110016", "old delhi": "110006", "new delhi": "110001",
+};
+
+const POSTAL_ROWS = Object.entries(PINCODES).flatMap(([pincode, info]) =>
+  [...new Set(info.areas.map(cleanAreaName))].filter(Boolean).map((area) => buildRow(pincode, area))
 );
+const tokenKey = (areaNorm) => areaNorm.split(" ").sort().join(" ");
+const postalKeys = new Set([...POSTAL_ROWS.map((r) => tokenKey(r.areaNorm)), ...SEARCH_ALIASES.map((a) => tokenKey(normSearch(a.area)))]);
+
+const CURATED_ROWS = SERVICE_AREAS.flatMap(({ area, localities }) =>
+  localities.map((locality) => {
+    const name = locality.replace(/\s*\(.*?\)\s*$/, "").trim();
+    const nameNorm = normSearch(name);
+    if (!nameNorm || postalKeys.has(tokenKey(nameNorm))) return null;
+    const postal = POSTAL_ROWS.find((r) => r.areaNorm.includes(nameNorm));
+    const pincode = postal?.pincode ?? AREA_ANCHOR_PINCODE[area.toLowerCase()];
+    return pincode ? buildRow(pincode, locality, { approximate: !postal, also: area }) : null;
+  })
+);
+
+const LOCATION_INDEX = [
+  ...POSTAL_ROWS,
+  ...CURATED_ROWS,
+  ...SEARCH_ALIASES.map((a) => buildRow(a.pincode, a.area, { approximate: true, also: a.also })),
+].filter(Boolean);
+
+// Rows for "<city> sector N" when no post office carries that sector.
+function sectorRow(q) {
+  const m = q.match(/^(?:(greater noida|noida|gurgaon|gurugram|faridabad|ghaziabad)\s+)?sector (\d{1,3})(?:\s+(greater noida|noida|gurgaon|gurugram|faridabad|ghaziabad))?$/);
+  if (!m) return null;
+  const cityKey = m[1] || m[3];
+  const anchor = cityKey && CITY_ANCHORS[cityKey];
+  if (!anchor) return null;
+  return buildRow(anchor.pincode, `Sector ${m[2]}, ${anchor.label}`, { approximate: true });
+}
+
+// Every typed word must start one of the row's words. The first typed word
+// that matched is the best signal; fully matching the area's own name ranks
+// above matching only through its city/district.
+function scoreRow(row, qTokens, q) {
+  if (row.areaNorm === q) return 0;
+  if (row.areaNorm.startsWith(q)) return 1;
+  const inArea = qTokens.every((t) => row.areaTokens.some((w) => w.startsWith(t)));
+  if (inArea) return row.approximate ? 3 : 2;
+  const inAll = qTokens.every((t) => row.allTokens.some((w) => w.startsWith(t)));
+  if (inAll) return row.approximate ? 5 : 4;
+  return null;
+}
+
+const toSuggestion = (row) => ({
+  label: `${row.area}, ${row.district}, ${row.pincode}`,
+  area: row.area,
+  pincode: row.pincode,
+  city: row.city,
+  district: row.district,
+  ...(row.approximate ? { approximate: true } : {}),
+});
 
 /**
  * Locality / pincode suggestions for what the customer has typed so far, so
  * they can pick "Karol Bagh, Central Delhi, 110005" without knowing the
- * pincode. Matches area names (prefix matches first, then words that start
- * with the text, then anywhere), or pincodes starting with typed digits.
- * Returns at most `limit` rows, never more than one per (area, pincode).
+ * pincode. Returns at most `limit` rows, never more than one per (area,
+ * pincode). Rows marked `approximate` use the nearest serviceable pincode
+ * for a place that has no post office of its own.
  */
 export function searchLocations(query, limit = 8) {
   const raw = String(query || "").trim();
   if (raw.length < 2) return [];
 
   if (/^\d+$/.test(raw)) {
-    return LOCATION_INDEX.filter((row, index, all) => row.pincode.startsWith(raw) && all.findIndex((other) => other.pincode === row.pincode) === index)
+    return LOCATION_INDEX.filter((row, index, all) => !row.approximate && row.pincode.startsWith(raw) && all.findIndex((other) => other.pincode === row.pincode) === index)
       .slice(0, limit)
-      .map((row) => ({ label: `${row.pincode}, ${row.district}`, area: row.area, pincode: row.pincode, city: row.city, district: row.district }));
+      .map(toSuggestion);
   }
 
-  const q = norm(raw);
+  const q = normSearch(raw);
   if (!q) return [];
+  const qTokens = q.split(" ");
   const scored = [];
   for (const row of LOCATION_INDEX) {
-    let score = null;
-    if (row.areaNorm === q) score = 0;
-    else if (row.areaNorm.startsWith(q)) score = 1;
-    else if (row.areaNorm.split(" ").some((word) => word.startsWith(q))) score = 2;
-    else if (row.areaNorm.includes(q)) score = 3;
-    else if (norm(`${row.area} ${row.district}`).includes(q)) score = 4;
+    const score = scoreRow(row, qTokens, q);
     if (score !== null) scored.push({ row, score });
   }
+  const synthetic = sectorRow(q);
+  if (synthetic && !scored.some(({ row }) => row.areaNorm === synthetic.areaNorm)) scored.push({ row: synthetic, score: 1.5 });
+
   scored.sort((a, b) => a.score - b.score || a.row.area.localeCompare(b.row.area));
-  return scored.slice(0, limit).map(({ row }) => ({
-    label: `${row.area}, ${row.district}, ${row.pincode}`,
-    area: row.area,
-    pincode: row.pincode,
-    city: row.city,
-    district: row.district,
-  }));
+  const seen = new Set();
+  const out = [];
+  for (const { row } of scored) {
+    const key = `${row.pincode}|${row.areaTokens.filter((t) => t !== "noida" && t !== "greater").sort().join(" ")}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(toSuggestion(row));
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 export function lookupPincode(pincode) {

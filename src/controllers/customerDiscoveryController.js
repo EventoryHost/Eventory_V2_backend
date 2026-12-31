@@ -14,6 +14,7 @@ import { resolveVendorForPackage } from "../utils/resolveVendor.js";
 import { buildGroupFilter, normalizeGroupId } from "../utils/packageGroup.js";
 import { groupAnchor, isSameVendor, loadGroupVariants } from "../services/packageVariantService.js";
 import { getPackageBasePrice } from "../utils/packagePrice.js";
+import { suggestLocationsWithFallback } from "../utils/locationSearch.js";
 import { buildCancellationSchedule } from "../services/policy/cancellationScheduleService.js";
 import { computeQuoteForLines } from "../services/cartPricingService.js";
 import { pickPackagesByEventType } from "../utils/eventTypeRanking.js";
@@ -1517,7 +1518,7 @@ export const getPackageFilters = async (req, res) => {
  */
 export const suggestLocations = async (req, res) => {
   const q = String(req.query.q || "").slice(0, 60);
-  res.status(200).json({ success: true, data: searchLocations(q, 8) });
+  res.status(200).json({ success: true, data: await suggestLocationsWithFallback(q, 8) });
 };
 
 export const getServiceableCities = async (req, res) => {

@@ -1,5 +1,6 @@
 import Booking, { PRE_ACCEPTANCE_STATUSES, istDayRange } from "../models/Booking.js";
 import Package from "../models/Package.js";
+import CartItem from "../models/CartItem.js";
 import { generateISTId } from "../utils/idGenerator.js";
 import { round2 } from "../utils/money.js";
 import { applyPricingBreakdown } from "../utils/pricingBreakdown.js";
@@ -137,6 +138,8 @@ export async function createBookingsFromCheckoutSession(session, payment, option
   // the /booking-success page reports (totalAmount + convenienceFee, per booking).
   let purchaseValue = 0;
   const purchasePackageIds = [];
+  // Cart items that became a booking: removed from the cart once the payment is recorded.
+  const bookedCartItemIds = [];
 
   for (const line of session.lines) {
     const quoteLine = quoteLines.find((q) => String(q.lineId) === String(line._id));
@@ -329,6 +332,7 @@ export async function createBookingsFromCheckoutSession(session, payment, option
     createdBookingIds.push(booking._id);
     purchaseValue += round2((booking.totalAmount || 0) + (booking.convenienceFee || 0));
     if (line.packageId) purchasePackageIds.push(String(line.packageId));
+    if (line.sourceCartItemId) bookedCartItemIds.push(String(line.sourceCartItemId));
 
     // NO slot reservation here (removed 2026-09-25). This used to call
     // reserveSlot() the instant payment landed, which marked the package's
@@ -354,6 +358,17 @@ export async function createBookingsFromCheckoutSession(session, payment, option
   // bookings sets this, not just the real-Cashfree one.
   payment.createdBookingIds = createdBookingIds;
   await payment.save();
+
+  // A booked item no longer belongs in the cart. Only the lines that actually
+  // became bookings are removed (a skipped/unavailable line stays), and a failure
+  // here must never undo or fail a booking that already exists.
+  if (bookedCartItemIds.length > 0) {
+    try {
+      await CartItem.deleteMany({ _id: { $in: bookedCartItemIds } });
+    } catch (err) {
+      console.error("[bookingCreationService] Could not clear booked items from the cart:", err.message);
+    }
+  }
 
   // Server-side Meta Conversions API Purchase (de-duplicated against the browser
   // Pixel by event_id). This is the ONLY place it is sent: every way bookings get
